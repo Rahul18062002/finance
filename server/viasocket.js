@@ -8,9 +8,12 @@ export const viasocket = new ViaSocket({
   secret: process.env.VIASOCKET_EMBED_SECRET
 })
 
+// Tests only (AF_FAKE=1): an in-memory stand-in for viaSocket, so every flow can run without real accounts.
+const FAKE = process.env.AF_FAKE === '1' ? (await import('../test/fake-viasocket.js')).fake : null
+
 // One fixed viaSocket user for the whole company: connections belong to the org, not to whoever clicked Connect.
 export const ORG_USER = 'assessmentflow-org'
-export const orgUser = () => viasocket.user(ORG_USER)
+export const orgUser = () => (FAKE ? FAKE.user : viasocket.user(ORG_USER))
 
 // The only apps this product uses, with the action/trigger ids the Connect popup asks consent for.
 export const APPS = {
@@ -24,13 +27,23 @@ export const APPS = {
     name: 'Gmail',
     serviceId: 'rowo0bqrhj5g',
     logo: 'https://stuff.thingsofbrand.com/gmail.com/images/imge_idrA5FDGTH_1763454052978.svg',
-    actions: ['rowogelpy0h6']
+    // Send Email, Reply To Thread, and the New Email Arrives trigger (questions by email)
+    actions: ['rowogelpy0h6', 'rowpco656a3b', 'row9ls2itxoc']
   },
   slack: {
     name: 'Slack',
     serviceId: 'rowbu58rc',
     logo: 'https://stuff.thingsofbrand.com/slack.com/images/img668216333e_slack.jpg',
-    actions: ['row1jrbor']
+    // Send Message, and the New Message in Channels trigger (questions asked in Slack)
+    actions: ['row1jrbor', 'rowhgo2uqw41']
+  },
+  'google-docs': {
+    name: 'Google Docs',
+    serviceId: 'row14rstzmzo',
+    optional: true,
+    logo: 'https://stuff.thingsofbrand.com/google.com/images/imgc_Google_Docs.png',
+    // Get Document Content, Create Tab in Document
+    actions: ['row8rsv3aaol', 'rowjl0anyuo2']
   }
 }
 
@@ -43,7 +56,22 @@ export const ACT = {
   updateRow: ['google-sheets', 'Update_Spreadsheet_Row', 'v27'],
   createTab: ['google-sheets', 'Create_Subsheet', 'v6'],
   sendEmail: ['gmail', 'Send_Email', 'v57'],
-  sendSlack: ['slack', 'Send_Message', 'v110']
+  sendSlack: ['slack', 'Send_Message', 'v110'],
+  replyEmail: ['gmail', 'Reply_To_Thread', 'v19'],
+  docContent: ['google-docs', 'Get_Document_Content', 'v12'],
+  docTab: ['google-docs', 'Create_Tab_in_Document', 'v3']
+}
+
+// Triggers this product subscribes to. trigger_id is what sampleEvent takes.
+export const TRIGGERS = {
+  tracker: { app: 'google-sheets', key: 'Row_Added_Or_Updated', version: 'v20' },
+  email: { app: 'gmail', key: 'New_Email_Arrives', version: 'v13' },
+  slack: { app: 'slack', key: 'New_Message_in_Channels', version: 'v29' }
+}
+export const TRIGGER_IDS = {
+  tracker: 'rowyysj8ut82',
+  email: 'row9ls2itxoc',
+  slack: 'rowhgo2uqw41'
 }
 
 export class UserError extends Error {
@@ -82,7 +110,7 @@ export async function connectionStatus() {
     const expired = !!(remote && remote.isExpired)
     const missing = !!(saved && live.length && !remote)
     return {
-      app, name: meta.name, logo: meta.logo, serviceId: meta.serviceId, actions: meta.actions,
+      app, name: meta.name, logo: meta.logo, serviceId: meta.serviceId, actions: meta.actions, optional: !!meta.optional,
       connected: !!saved && !missing, expired, label: saved?.label || null,
       reconnectAuthId: expired ? saved.auth_id : null
     }
@@ -97,6 +125,7 @@ const friendly = (app, e) => {
   if (/paused/i.test(msg)) return `The ${name} connection is paused in viaSocket.`
   if (app === 'google-sheets' && /not found|404|permission|403|does not have/i.test(msg)) return "We couldn't open this sheet — make sure the connected Google account can view and edit it."
   if (app === 'google-sheets' && /Unable to parse range|invalid range/i.test(msg)) return "We couldn't read that part of the sheet. Check the tab, columns and rows."
+  if (app === 'google-docs' && /not found|404|permission|403/i.test(msg)) return "We couldn't open this document — make sure the connected Google account can view it."
   if (app === 'slack' && /channel_not_found|not_in_channel/i.test(msg)) return 'Slack could not post to that channel. Invite the connected Slack account to it, or pick another channel.'
   if (/429|rate/i.test(msg)) return `${name} is busy right now. Please try again in a minute.`
   return `${name} didn't accept the request. Please try again; if it keeps failing, reconnect ${name} in Settings.`
@@ -109,7 +138,7 @@ export async function run(act, inputData) {
   if (!conn?.script_id) throw new UserError(`Connect ${APPS[app].name} in Settings first.`)
   let res
   try {
-    res = await viasocket.runAction(conn.script_id, key, inputData, { version })
+    res = FAKE ? await FAKE.run(app, key, inputData) : await viasocket.runAction(conn.script_id, key, inputData, { version })
   } catch (e) {
     console.error(`[viasocket] ${key} failed:`, e?.status, String(e?.message || e).slice(0, 500))
     throw new UserError(friendly(app, e), e)
@@ -129,7 +158,9 @@ export async function run(act, inputData) {
 const PICKERS = {
   spreadsheet: ['google-sheets', 'Get_Rows_From_Range', 'v17', 'spreadsheet_Id'],
   tab: ['google-sheets', 'Get_Rows_From_Range', 'v17', 'grid_Id'],
-  slackChannel: ['slack', 'Send_Message', 'v110', 'destination.channel_id']
+  slackChannel: ['slack', 'Send_Message', 'v110', 'destination.channel_id'],
+  gmailLabel: ['gmail', 'New_Email_Arrives', 'v13', 'searchFields.label'],
+  document: ['google-docs', 'Get_Document_Content', 'v12', 'document_id']
 }
 export async function listPicker(kind, { search, paginate, spreadsheetId } = {}) {
   const p = PICKERS[kind]

@@ -90,6 +90,84 @@ CREATE TABLE IF NOT EXISTS notifications (
   at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS knowledge_bases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  spreadsheet_id TEXT NOT NULL,
+  spreadsheet_name TEXT,
+  gid TEXT NOT NULL,
+  title TEXT,
+  q_col TEXT NOT NULL,
+  a_col TEXT NOT NULL,
+  header_row INTEGER NOT NULL DEFAULT 0,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  count INTEGER,
+  with_answers INTEGER,
+  checked_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+-- Every change AssessmentFlow makes to a knowledge-base sheet (the content itself stays in the sheet).
+CREATE TABLE IF NOT EXISTS kb_changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kb_id INTEGER NOT NULL,
+  action TEXT NOT NULL,           -- add | fill | edit
+  row INTEGER,
+  question TEXT,
+  before TEXT,
+  after TEXT,
+  source TEXT,                    -- manual | bulk | pending | assessment | ask
+  at TEXT NOT NULL
+);
+
+-- Draft answers for pending questions, one per normalised question text.
+CREATE TABLE IF NOT EXISTS drafts (
+  key TEXT PRIMARY KEY,
+  answer TEXT NOT NULL DEFAULT '',
+  add_to_kb INTEGER NOT NULL DEFAULT 1,
+  exported_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+-- Every email and Slack message, automatic or manual. once_key makes automatic ones go out once.
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  once_key TEXT UNIQUE,
+  assessment_id INTEGER,
+  event TEXT NOT NULL,
+  channel TEXT NOT NULL,          -- email | slack
+  recipients TEXT,
+  subject TEXT,
+  status TEXT NOT NULL,           -- sending | sent | failed
+  error TEXT,
+  payload TEXT,                   -- what was sent, so a failed one can be retried as is
+  test INTEGER NOT NULL DEFAULT 0,
+  at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS uploads (
+  id TEXT PRIMARY KEY,
+  filename TEXT NOT NULL,
+  kind TEXT NOT NULL,             -- xlsx | csv | docx | pdf
+  size INTEGER,
+  parsed TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS asks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  question TEXT NOT NULL,
+  kb_id INTEGER,
+  master_key TEXT,
+  answer TEXT,
+  status TEXT NOT NULL,           -- answered | not_found | empty_master
+  at TEXT NOT NULL
+);
+
+-- Emails and Slack messages already turned into assessments (viaSocket may deliver one twice).
+CREATE TABLE IF NOT EXISTS intake_seen (key TEXT PRIMARY KEY, at TEXT NOT NULL);
+
 CREATE TABLE IF NOT EXISTS tracker_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   received_at TEXT NOT NULL,
@@ -97,6 +175,21 @@ CREATE TABLE IF NOT EXISTS tracker_events (
   outcome TEXT
 );
 `)
+
+// Columns added after the first release.
+const addColumn = (table, col, type) => {
+  const has = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col)
+  if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`)
+}
+addColumn('assessments', 'kind', "TEXT NOT NULL DEFAULT 'sheet'") // sheet | xlsx | csv | docx | pdf | paste | gdoc | email | slack
+addColumn('assessments', 'kb_id', 'INTEGER')
+addColumn('assessments', 'upload_id', 'TEXT')
+addColumn('assessments', 'meta', 'TEXT')           // per kind: email thread, Slack thread, doc id, file sheet name…
+addColumn('assessments', 'extra_emails', 'TEXT')   // extra recipients for this assessment only
+addColumn('questions', 'loc', 'TEXT')              // where the question sits in a file (docx paragraph or table cell)
+addColumn('questions', 'applied_at', 'TEXT')
+addColumn('questions', 'apply_error', 'TEXT')
+addColumn('questions', 'kb_action_error', 'TEXT')
 
 export const now = () => new Date().toISOString()
 

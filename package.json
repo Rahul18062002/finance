@@ -8,11 +8,14 @@
   },
   "scripts": {
     "start": "node server/index.js",
-    "test": "node --env-file-if-exists=.env --test test/unit.test.js",
+    "test": "node --env-file-if-exists=.env --test test/unit.test.js test/flow.test.js",
     "dev": "node --env-file=.env server/index.js"
   },
   "dependencies": {
+    "exceljs": "^4.4.0",
     "express": "^4.22.3",
+    "jszip": "^3.10.2",
+    "pdfjs-dist": "^4.10.38",
     "viasocket-apps": "^0.21.5"
   }
 }

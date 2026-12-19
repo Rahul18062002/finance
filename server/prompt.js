@@ -60,8 +60,28 @@ Return ONLY valid minified JSON, same order as INPUT 1 — no markdown, no fence
 - Each value is either a master key or "Not Found" — no other text.
 - Output nothing except the JSON object.`
 
-export function buildPrompt(clientQuestions, masterQuestions, masterLetter = 'B') {
-  let t = MATCHING_PROMPT
+export const PLACEHOLDERS = ['{{CLIENT_QUESTIONS_JSON}}', '{{MASTER_QUESTIONS_JSON}}']
+
+/** Checks a custom prompt: both inputs must be in it exactly once. Returns a list of problems in plain words. */
+export function checkPrompt(text) {
+  const t = String(text || '')
+  const problems = []
+  if (t.trim().length < 50) problems.push('The prompt is too short.')
+  for (const p of PLACEHOLDERS) {
+    const n = t.split(p).length - 1
+    if (n === 0) problems.push(`It must contain ${p} — that is where the ${p.includes('CLIENT') ? 'client questions' : 'knowledge-base questions'} go.`)
+    if (n > 1) problems.push(`${p} appears ${n} times; keep it once.`)
+  }
+  if (t.length > 20000) problems.push('The prompt is longer than 20,000 characters.')
+  return problems
+}
+
+/**
+ * Fills the prompt. `template` is the team's own prompt (Settings → Matching prompt) or the default above.
+ * The knowledge-base column letter replaces "B" when the knowledge base's question column is not B.
+ */
+export function buildPrompt(clientQuestions, masterQuestions, masterLetter = 'B', template = MATCHING_PROMPT) {
+  let t = template || MATCHING_PROMPT
   if (masterLetter !== 'B') {
     t = t.replaceAll('letter "B"', `letter "${masterLetter}"`)
       .replace('"B95"', `"${masterLetter}95"`)

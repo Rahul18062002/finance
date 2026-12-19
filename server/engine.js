@@ -1,73 +1,47 @@
-// Processing: read once, batch, match with AI, validate, write, count. Retry-safe and resumable per batch.
+// Processing: read the knowledge base once per run, batch, match with AI, validate, write, count.
+// Retry-safe and resumable per batch. Works for every input kind; only where the answers go differs.
 import { db, now, tx, getSetting } from './db.js'
 import { orgUser, UserError } from './viasocket.js'
-import { buildPrompt } from './prompt.js'
-import { readColumn, readGrid, batchUpdate, detectLayout, buildMaster, colToNum, numToCol, listTabs } from './sheets.js'
-import { notifyOnce, mirrorTracker } from './notify.js'
+import { buildPrompt, MATCHING_PROMPT } from './prompt.js'
+import { readColumn, batchUpdate } from './sheets.js'
+import { kbFor, readKb, shortlist } from './kb.js'
+import { notifyEvent, mirrorTracker } from './notify.js'
+import { getUpload, fileSheetQuestions } from './inputs.js'
+import { deliver } from './deliver.js'
 
 export const NOT_FOUND = 'Not Found'
 const AI_MESSAGE_LIMIT = 50000
+const SHORTLIST_AT = 400 // knowledge bases larger than this send each batch only its closest entries
 const running = new Set()
 
+export const promptTemplate = () => getSetting('promptTemplate', null) || MATCHING_PROMPT
 export const settings = () => ({
   batchSize: getSetting('batchSize', 10),
   model: getSetting('model', 'gpt-5.6-luna'),
   service: getSetting('service', 'openai'),
   markerNotFound: getSetting('markerNotFound', ''),
   markerEmpty: getSetting('markerEmpty', ''),
-  master: getSetting('master', null) // { spreadsheetId, gid, title, name, qCol, aCol, headerRow, url }
+  prompt: promptTemplate()
 })
 
 export const getAssessment = (id) => db.prepare('SELECT * FROM assessments WHERE id = ?').get(id)
-const setStatus = (id, fields) => {
+export const setStatus = (id, fields) => {
   const keys = Object.keys(fields)
   db.prepare(`UPDATE assessments SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => fields[k]), id)
 }
 
-/** Reads the master sheet and returns its entries (question rows only). */
-export async function readMaster(master) {
-  const tabs = await listTabs(master.spreadsheetId)
-  const tab = tabs.find((t) => t.gid === String(master.gid))
-  if (!tab) throw new UserError("We couldn't find the master sheet's tab. Pick the master sheet again in Settings.")
-  const maxRow = Math.min(tab.rows, 5000)
-  const grid = await readGrid(master.spreadsheetId, master.gid, [master.qCol, master.aCol], 1, maxRow)
-  return buildMaster(grid, master)
-}
-
-/** Detects the layout of a tab: reads columns A.. (up to 26) for the first rows. */
-export async function detectTab(spreadsheetId, gid, { companyNames } = {}) {
-  const tabs = await listTabs(spreadsheetId)
-  const tab = tabs.find((t) => t.gid === String(gid))
-  if (!tab) throw new UserError("We couldn't find that tab in the spreadsheet.")
-  const maxRow = Math.min(tab.rows, 1000)
-  const cols = Array.from({ length: Math.min(tab.cols, 26) }, (_, i) => numToCol(i + 1))
-  const grid = await readGrid(spreadsheetId, gid, cols, 1, maxRow)
-  const used = cols.filter((c) => grid[c].size > 0)
-  const lastUsed = used.length ? colToNum(used[used.length - 1]) : 1
-  for (const c of cols) if (colToNum(c) > lastUsed + 1) delete grid[c]
-  return { tab, layout: detectLayout(grid, { maxRow, companyNames }) }
-}
-
-/** Creates the question rows and batches for an assessment (once). */
-export async function prepare(a) {
-  const has = db.prepare('SELECT COUNT(*) n FROM questions WHERE assessment_id = ?').get(a.id).n
-  if (has) return
-  const [qMap, aMap] = await Promise.all([
-    readColumn(a.spreadsheet_id, a.sheet_gid, a.q_col, a.start_row, a.end_row),
-    readColumn(a.spreadsheet_id, a.sheet_gid, a.a_col, a.start_row, a.end_row)
-  ])
-  const rows = [...qMap.entries()].filter(([, t]) => t.trim()).sort((x, y) => x[0] - y[0])
-  if (!rows.length) throw new UserError(`We found no questions in column ${a.q_col}, rows ${a.start_row}–${a.end_row}.`)
+/** Inserts the question rows and batches. rows: [{ cell, row, text, existing, loc }] */
+export function insertQuestions(a, rows) {
   const size = a.batch_size || 10
   tx(() => {
-    const ins = db.prepare('INSERT INTO questions (assessment_id, cell, row, text, existing_answer, status, batch_no) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    const ins = db.prepare('INSERT INTO questions (assessment_id, cell, row, text, existing_answer, status, batch_no, loc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
     let i = 0
-    for (const [r, text] of rows) {
-      const existing = (aMap.get(r) || '').trim()
+    for (const r of rows) {
+      const existing = String(r.existing || '').trim()
       const skip = existing && a.existing_mode !== 'overwrite'
       const batch = skip ? null : Math.floor(i / size) + 1
       if (!skip) i++
-      ins.run(a.id, `${a.q_col}${r}`, r, text.trim(), existing || null, skip ? 'skipped_existing' : 'pending', batch)
+      ins.run(a.id, r.cell, r.row, String(r.text).trim(), existing || null, skip ? 'skipped_existing' : 'pending', batch, r.loc ? JSON.stringify(r.loc) : null)
     }
     const nb = Math.ceil(i / size)
     const insB = db.prepare('INSERT OR IGNORE INTO batches (assessment_id, batch_no) VALUES (?, ?)')
@@ -76,7 +50,27 @@ export async function prepare(a) {
   })
 }
 
-/** Validates an AI answer. Returns { map, invalid } where invalid counts keys that had to become Not Found. */
+/** Reads the questions (Google Sheet or spreadsheet file) the first time; other kinds got theirs when created. */
+export async function prepare(a) {
+  const has = db.prepare('SELECT COUNT(*) n FROM questions WHERE assessment_id = ?').get(a.id).n
+  if (has) return
+  let rows
+  if (a.kind === 'sheet') {
+    const [qMap, aMap] = await Promise.all([
+      readColumn(a.spreadsheet_id, a.sheet_gid, a.q_col, a.start_row, a.end_row),
+      readColumn(a.spreadsheet_id, a.sheet_gid, a.a_col, a.start_row, a.end_row)
+    ])
+    rows = [...qMap.entries()].filter(([, t]) => t.trim()).sort((x, y) => x[0] - y[0]).map(([r, text]) => ({ cell: `${a.q_col}${r}`, row: r, text, existing: aMap.get(r) || '' }))
+  } else if (a.kind === 'xlsx' || a.kind === 'csv') {
+    const up = getUpload(a.upload_id)
+    if (!up) throw new UserError('The uploaded file has expired. Upload it again.')
+    rows = await fileSheetQuestions(up, { sheet: JSON.parse(a.meta || '{}').sheet, qCol: a.q_col, aCol: a.a_col, startRow: a.start_row, endRow: a.end_row })
+  } else throw new UserError('This assessment has no questions.')
+  if (!rows.length) throw new UserError(`We found no questions in column ${a.q_col}, rows ${a.start_row}–${a.end_row}.`)
+  insertQuestions(a, rows)
+}
+
+/** Validates an AI answer. Returns { map, invalid, ok } where invalid counts keys that had to become Not Found. */
 export function validate(answer, batchKeys, masterKeys) {
   let obj = answer
   if (typeof obj === 'string') { try { obj = JSON.parse(obj) } catch { obj = null } }
@@ -96,11 +90,23 @@ export function validate(answer, batchKeys, masterKeys) {
   return { map, invalid, ok: !!shapeOk && invalid === 0 }
 }
 
-async function askAI(a, batchNo, attempt, clientQs, masterQs, masterLetter, s) {
-  const message = buildPrompt(clientQs, masterQs, masterLetter)
-  if (message.length > AI_MESSAGE_LIMIT) {
-    throw new UserError(`The master sheet is too large to send to AI in one request (${message.length.toLocaleString()} characters; the limit is ${AI_MESSAGE_LIMIT.toLocaleString()}).`)
+/** The knowledge-base entries to send with a batch: all of them, or the closest ones for a big knowledge base. */
+export function entriesFor(entries, questions, letter, template) {
+  const all = Object.fromEntries(entries.map((m) => [m.key, m.question]))
+  const probe = buildPrompt(Object.fromEntries(questions.map((q, i) => [`Q${i}`, q])), all, letter, template)
+  if (entries.length <= SHORTLIST_AT && probe.length <= AI_MESSAGE_LIMIT) return entries
+  let cap = 150
+  let list = shortlist(entries, questions, cap)
+  while (cap > 20 && buildPrompt(Object.fromEntries(questions.map((q, i) => [`Q${i}`, q])), Object.fromEntries(list.map((m) => [m.key, m.question])), letter, template).length > AI_MESSAGE_LIMIT) {
+    cap = Math.floor(cap * 0.7); list = shortlist(entries, questions, cap)
   }
+  return list
+}
+
+/** One AI matching call. Returns the raw content, or null when the call failed (the batch is then retried once). */
+export async function askAI(tag, clientQs, masterQs, letter, s) {
+  const message = buildPrompt(clientQs, masterQs, letter, s.prompt)
+  if (message.length > AI_MESSAGE_LIMIT) throw new UserError(`The questions are too long to send to AI in one request (${message.length.toLocaleString()} characters; the limit is ${AI_MESSAGE_LIMIT.toLocaleString()}). Lower the batch size in Settings.`)
   const keys = Object.keys(clientQs)
   const allowed = [...Object.keys(masterQs), NOT_FOUND]
   const jsonSchema = {
@@ -109,30 +115,32 @@ async function askAI(a, batchNo, attempt, clientQs, masterQs, masterLetter, s) {
     schema: { type: 'object', additionalProperties: false, required: keys, properties: Object.fromEntries(keys.map((k) => [k, { type: 'string', enum: allowed }])) }
   }
   try {
-    const r = await orgUser().ai.send({
-      threadId: `match-${a.id}-${batchNo}-${attempt}-${Date.now().toString(36)}`,
-      message, service: s.service, model: s.model, responseType: 'json_schema', jsonSchema
-    })
+    const r = await orgUser().ai.send({ threadId: `${tag}-${Date.now().toString(36)}`, message, service: s.service, model: s.model, responseType: 'json_schema', jsonSchema })
     return r.content
   } catch (e) {
-    console.error('[ai] batch', batchNo, 'failed:', e?.status, String(e?.message || e).slice(0, 300))
+    console.error('[ai]', tag, 'failed:', e?.status, String(e?.message || e).slice(0, 300))
     if (e?.status === 402) throw new UserError('The viaSocket plan has no AI credits left. Upgrade the plan, then retry.')
-    return null // treated as malformed; the batch is retried once
+    return null
   }
 }
 
-async function runBatch(a, b, master, s) {
-  const qs = db.prepare("SELECT * FROM questions WHERE assessment_id = ? AND batch_no = ? ORDER BY row").all(a.id, b.batch_no)
-  const clientQs = Object.fromEntries(qs.map((q) => [q.cell, q.text]))
+/** Matches questions ({ key: text }) against knowledge-base entries; retries once on a bad answer. */
+export async function match(tag, clientQs, entries, kb, s = settings()) {
   const keys = Object.keys(clientQs)
-  const masterQs = Object.fromEntries(master.map((m) => [m.key, m.question]))
+  const use = entriesFor(entries, Object.values(clientQs), kb.q_col, s.prompt)
+  const masterQs = Object.fromEntries(use.map((m) => [m.key, m.question]))
   const masterKeys = new Set(Object.keys(masterQs))
-  const byKey = new Map(master.map((m) => [m.key, m]))
-  const letter = s.master.qCol
-
-  let res = validate(await askAI(a, b.batch_no, 1, clientQs, masterQs, letter, s), keys, masterKeys)
+  let res = validate(await askAI(`${tag}-1`, clientQs, masterQs, kb.q_col, s), keys, masterKeys)
   let retried = 0
-  if (!res.ok) { retried = 1; res = validate(await askAI(a, b.batch_no, 2, clientQs, masterQs, letter, s), keys, masterKeys) }
+  if (!res.ok) { retried = 1; res = validate(await askAI(`${tag}-2`, clientQs, masterQs, kb.q_col, s), keys, masterKeys) }
+  return { ...res, retried, sent: use.length }
+}
+
+async function runBatch(a, b, kbData, kb, s) {
+  const qs = db.prepare('SELECT * FROM questions WHERE assessment_id = ? AND batch_no = ? ORDER BY row, id').all(a.id, b.batch_no)
+  const clientQs = Object.fromEntries(qs.map((q) => [q.cell, q.text]))
+  const byKey = new Map(kbData.entries.map((m) => [m.key, m]))
+  const res = await match(`match-${a.id}-${b.batch_no}`, clientQs, kbData.entries, kb, s)
 
   const results = qs.map((q) => {
     const mk = res.map[q.cell]
@@ -140,18 +148,20 @@ async function runBatch(a, b, master, s) {
     const ans = byKey.get(mk).answer
     return ans ? { q, status: 'answered', masterKey: mk, answer: ans } : { q, status: 'empty_master', masterKey: mk, answer: null }
   })
-  const cells = []
-  for (const r of results) {
-    if (r.status === 'answered') cells.push({ cell: `${a.a_col}${r.q.row}`, value: r.answer })
-    else if (r.status === 'not_found' && s.markerNotFound) cells.push({ cell: `${a.a_col}${r.q.row}`, value: s.markerNotFound })
-    else if (r.status === 'empty_master' && s.markerEmpty) cells.push({ cell: `${a.a_col}${r.q.row}`, value: s.markerEmpty })
+  if (a.kind === 'sheet') {
+    const cells = []
+    for (const r of results) {
+      if (r.status === 'answered') cells.push({ cell: `${a.a_col}${r.q.row}`, value: r.answer })
+      else if (r.status === 'not_found' && s.markerNotFound) cells.push({ cell: `${a.a_col}${r.q.row}`, value: s.markerNotFound })
+      else if (r.status === 'empty_master' && s.markerEmpty) cells.push({ cell: `${a.a_col}${r.q.row}`, value: s.markerEmpty })
+    }
+    await batchUpdate(a.spreadsheet_id, a.sheet_gid, cells) // one request per batch; rewriting the same values is harmless
   }
-  await batchUpdate(a.spreadsheet_id, a.sheet_gid, cells) // one request per batch; rewriting the same values is harmless
   tx(() => {
     const up = db.prepare('UPDATE questions SET status = ?, master_key = ?, answer = ? WHERE id = ?')
     for (const r of results) up.run(r.status, r.masterKey, r.answer, r.q.id)
     db.prepare("UPDATE batches SET status = 'done', ai_retried = ?, invalid_keys = ?, error = NULL, done_at = ? WHERE assessment_id = ? AND batch_no = ?")
-      .run(retried, res.invalid, now(), a.id, b.batch_no)
+      .run(res.retried, res.invalid, now(), a.id, b.batch_no)
     db.prepare("UPDATE assessments SET batches_done = (SELECT COUNT(*) FROM batches WHERE assessment_id = ? AND status = 'done') WHERE id = ?").run(a.id, a.id)
   })
 }
@@ -177,25 +187,24 @@ export async function processAssessment(id) {
     let a = getAssessment(id)
     if (!a || ['Answered', 'Completed'].includes(a.status)) return
     const s = settings()
-    if (!s.master) throw new UserError('Pick the master sheet in Settings first.')
+    const kb = kbFor(a.kb_id)
+    if (!a.kb_id) setStatus(id, { kb_id: kb.id })
+    const first = a.status === 'New'
     setStatus(id, { status: 'In Progress', failure_reason: null })
     await mirrorTracker(getAssessment(id))
+    if (first) notifyEvent(getAssessment(id), 'started').catch(() => {})
     await prepare(a)
     a = getAssessment(id)
 
-    // The master sheet is read once per assessment and kept, so a resumed run uses the same snapshot.
-    let master = a.master_snapshot ? JSON.parse(a.master_snapshot) : null
-    if (!master) {
-      master = await readMaster(s.master)
-      if (!master.length) throw new UserError('The master sheet has no questions in the chosen columns.')
-      setStatus(id, { master_snapshot: JSON.stringify(master) })
-    }
+    // Read once per run from the sheet (nothing is stored); a resumed run reads it again.
+    const kbData = await readKb(kb, { fresh: true })
+    if (!kbData.entries.length) throw new UserError(`The knowledge base “${kb.name}” has no questions in the chosen columns.`)
 
     const pending = db.prepare("SELECT * FROM batches WHERE assessment_id = ? AND status != 'done' ORDER BY batch_no").all(id)
     for (const b of pending) {
       db.prepare('UPDATE batches SET attempts = attempts + 1 WHERE assessment_id = ? AND batch_no = ?').run(id, b.batch_no)
       try {
-        await runBatch(a, b, master, s)
+        await runBatch(a, b, kbData, kb, s)
       } catch (e) {
         const reason = e.userMessage || 'Something went wrong while processing.'
         db.prepare("UPDATE batches SET status = 'failed', error = ? WHERE assessment_id = ? AND batch_no = ?").run(reason, id, b.batch_no)
@@ -207,12 +216,14 @@ export async function processAssessment(id) {
     const unanswered = (c.not_found || 0) + (c.empty_master || 0)
     setStatus(id, { status: 'Answered', processed_at: now() })
     await mirrorTracker(getAssessment(id))
+    await deliver(getAssessment(id), 'auto').catch((e) => console.error('[deliver]', id, e?.userMessage || e?.message))
     if (unanswered === 0) await complete(id)
-    else await notifyOnce(getAssessment(id), 'manual')
+    else await notifyEvent(getAssessment(id), 'manual')
   } catch (e) {
     console.error(`[engine] assessment ${id} failed:`, e?.cause?.message || e?.message)
     setStatus(id, { status: 'Failed', failure_reason: e.userMessage || 'Something went wrong while processing. Try again.' })
     await mirrorTracker(getAssessment(id)).catch(() => {})
+    await notifyEvent(getAssessment(id), 'failed').catch(() => {})
   } finally {
     running.delete(id)
   }
@@ -228,12 +239,10 @@ export async function complete(id) {
   const fresh = getAssessment(id)
   await mirrorTracker(fresh)
   const unanswered = fresh.not_found + fresh.empty_master
-  return notifyOnce(fresh, unanswered === 0 ? 'all' : 'manual')
+  return notifyEvent(fresh, unanswered === 0 ? 'all' : 'manual')
 }
 
 /** On start-up, resume anything that was interrupted mid-run. */
 export function resumeInterrupted() {
-  for (const { id } of db.prepare("SELECT id FROM assessments WHERE status IN ('In Progress', 'New')").all()) {
-    processAssessment(id)
-  }
+  for (const { id } of db.prepare("SELECT id FROM assessments WHERE status IN ('In Progress', 'New')").all()) processAssessment(id)
 }

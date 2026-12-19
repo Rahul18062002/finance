@@ -215,3 +215,17 @@ export function buildMaster(grid, layout) {
   entries.sort((a, b) => a.row - b.row)
   return entries
 }
+
+/** Detects the layout of a tab: reads columns A.. (up to 26) for the first rows. */
+export async function detectTab(spreadsheetId, gid, { companyNames } = {}) {
+  const tabs = await listTabs(spreadsheetId)
+  const tab = tabs.find((t) => t.gid === String(gid))
+  if (!tab) throw new UserError("We couldn't find that tab in the spreadsheet.")
+  const maxRow = Math.min(tab.rows, 1000)
+  const cols = Array.from({ length: Math.min(tab.cols, 26) }, (_, i) => numToCol(i + 1))
+  const grid = await readGrid(spreadsheetId, gid, cols, 1, maxRow)
+  const used = cols.filter((c) => grid[c].size > 0)
+  const lastUsed = used.length ? colToNum(used[used.length - 1]) : 1
+  for (const c of cols) if (colToNum(c) > lastUsed + 1) delete grid[c]
+  return { tab, layout: detectLayout(grid, { maxRow, companyNames }) }
+}

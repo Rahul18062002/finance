@@ -102,3 +102,37 @@ test('two plain response columns: picks the emptier one and says it is unsure', 
   const L = detectLayout(grid({ B, C, D }), { maxRow: 20 })
   assert.equal(L.aCol, 'D'); assert.equal(L.sure, false)
 })
+
+test('big knowledge base: shortlist keeps the right entry and the prompt under the limit', async () => {
+  const { entriesFor } = await import('../server/engine.js')
+  const { MATCHING_PROMPT: P } = await import('../server/prompt.js')
+  const entries = Array.from({ length: 3000 }, (_, i) => ({ key: `B${i + 2}`, row: i + 2, question: `Filler policy question number ${i} about topic ${i % 37} and area ${i % 11} for compliance review?`, answer: 'x' }))
+  entries.push({ key: 'B5000', row: 5000, question: 'Is customer data encrypted at rest with AES-256?', answer: 'Yes' })
+  const qs = ['Is customer data encrypted at rest?', 'Do you have a filler policy about topic 3?']
+  const list = entriesFor(entries, qs, 'B', P)
+  assert.ok(list.length <= 150 && list.length > 10)
+  assert.ok(list.some((e) => e.key === 'B5000'))
+  const small = entries.slice(0, 50)
+  assert.equal(entriesFor(small, qs, 'B', P).length, 50, 'small knowledge bases are sent whole')
+})
+
+test('custom prompt check', async () => {
+  const { checkPrompt, buildPrompt: bp } = await import('../server/prompt.js')
+  assert.deepEqual(checkPrompt(MATCHING_PROMPT), [])
+  assert.equal(checkPrompt('short').length, 2 + 1)
+  const t = 'Custom prompt text that is long enough to be accepted by the check. {{CLIENT_QUESTIONS_JSON}} then {{MASTER_QUESTIONS_JSON}}'
+  assert.deepEqual(checkPrompt(t), [])
+  assert.equal(bp({ Q1: 'a $& b' }, { A2: 'c' }, 'A', t), 'Custom prompt text that is long enough to be accepted by the check. {"Q1":"a $& b"} then {"A2":"c"}')
+})
+
+test('email template rendering escapes values and keeps blocks', async () => {
+  process.env.DATA_DIR = process.env.DATA_DIR || (await import('node:fs')).mkdtempSync('/tmp/af-unit-')
+  const { render } = await import('../server/notify.js')
+  const a = { id: 0, client_name: '<b>Evil</b> & Co', kind: 'sheet', spreadsheet_id: 'S', sheet_gid: '0', total: 2 }
+  const m = render('manual', a, { list: [{ row: 3, cell: 'B3', text: 'Is <x> ok?', status: 'not_found', client: 'x' }] })
+  assert.match(m.subject, /<b>Evil<\/b> & Co/) // subject is plain text
+  assert.match(m.html, /&lt;b&gt;Evil&lt;\/b&gt; &amp; Co/)
+  assert.match(m.html, /Is &lt;x&gt; ok\?/)
+  assert.match(m.html, /Open Client Sheet/)
+  assert.match(m.slack, /&lt;b&gt;Evil/)
+})
