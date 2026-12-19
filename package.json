@@ -1,0 +1,18 @@
+{
+  "name": "assessmentflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --env-file-if-exists=.env --test test/unit.test.js",
+    "dev": "node --env-file=.env server/index.js"
+  },
+  "dependencies": {
+    "express": "^4.22.3",
+    "viasocket-apps": "^0.21.5"
+  }
+}

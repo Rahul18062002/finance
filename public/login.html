@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · AssessmentFlow</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body class="login">
+<form class="card narrow" method="post" action="/login">
+  <h1><img src="/favicon.svg" alt="" width="24" height="24"> AssessmentFlow</h1>
+  <p class="muted">Enter the team password to continue.</p>
+  <label>Password <input type="password" name="password" autocomplete="current-password" required autofocus></label>
+  <p class="error" id="wrong" hidden>That password didn't work. Try again.</p>
+  <button class="primary" type="submit">Sign in</button>
+</form>
+<script>if (location.search.includes('wrong=1')) document.getElementById('wrong').hidden = false</script>
+</body>
+</html>
