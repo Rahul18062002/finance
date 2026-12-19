@@ -5,18 +5,26 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AssessmentFlow</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-<header class="top">
-  <a href="#/" class="brand"><img src="/favicon.svg" alt="" width="22" height="22"> AssessmentFlow</a>
-  <nav>
-    <a href="#/" data-nav="dash">Dashboard</a>
-    <a href="#/new" data-nav="new">New assessment</a>
-    <a href="#/settings" data-nav="settings">Settings</a>
-  </nav>
-</header>
-<main id="view" aria-live="polite"></main>
+<div class="shell">
+  <aside class="side">
+    <a href="#/" class="brand"><img src="/favicon.svg" alt="" width="28" height="28"><span><b>AssessmentFlow</b><small>Security questionnaires</small></span></a>
+    <nav>
+      <a href="#/" data-nav="dash"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h6v8H3zM11 3h6v5h-6zM11 10h6v7h-6zM3 13h6v4H3z"/></svg>Overview</a>
+      <a href="#/new" data-nav="new"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>New assessment</a>
+      <a href="#/settings" data-nav="settings"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.5v2.2M10 15.3v2.2M2.5 10h2.2M15.3 10h2.2M4.7 4.7l1.6 1.6M13.7 13.7l1.6 1.6M4.7 15.3l1.6-1.6M13.7 6.3l1.6-1.6"/></svg>Settings</a>
+    </nav>
+    <div class="side-foot" id="sideConn"></div>
+  </aside>
+  <div class="main">
+    <main id="view" aria-live="polite"></main>
+  </div>
+</div>
 <div id="toast" role="status"></div>
 <script type="module" src="/app.js"></script>
 </body>

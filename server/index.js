@@ -6,7 +6,7 @@ import { db, now, getSetting, setSetting } from './db.js'
 import { viasocket, orgUser, APPS, saveConnection, connectionStatus, listPicker, UserError, getConnection } from './viasocket.js'
 import { parseSheetLink, sheetUrl, listTabs, appendRows, ensureTab, batchUpdate, colToNum } from './sheets.js'
 import { processAssessment, complete, detectTab, readMaster, getAssessment, recount, resumeInterrupted, isRunning, settings } from './engine.js'
-import { notifyOnce } from './notify.js'
+import { notifyOnce, trackerTime } from './notify.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const app = express()
@@ -59,7 +59,7 @@ app.get('/api/state', wrap(async () => {
     master: master ? { name: master.name, title: master.title, qCol: master.qCol, aCol: master.aCol, url: master.url, count: master.count, withAnswers: master.withAnswers } : null,
     tracker: (() => { const t = getSetting('tracker', null); return t ? { name: t.name, title: t.title, url: sheetUrl(t.spreadsheetId, t.gid), subscribed: !!t.subscriptionId } : null })(),
     notifications: { emailTo: n.emailTo || [], slackChannel: n.slackChannel || null, senderName: n.senderName || '' },
-    options: { batchSize: getSetting('batchSize', 10), model: getSetting('model', 'gpt-5.6-luna'), markerNotFound: getSetting('markerNotFound', ''), markerEmpty: getSetting('markerEmpty', '') },
+    options: { batchSize: getSetting('batchSize', 10), model: getSetting('model', 'gpt-5.6-luna'), markerNotFound: getSetting('markerNotFound', ''), markerEmpty: getSetting('markerEmpty', ''), companyNames: getSetting('companyNames', []), timeZone: getSetting('timeZone', 'Asia/Kolkata') },
     assessments: db.prepare('SELECT COUNT(*) n FROM assessments').get().n,
     passwordProtected: !!PASSWORD
   }
@@ -110,7 +110,7 @@ app.post('/api/sheets/resolve', wrap(async (req) => {
 
 app.post('/api/sheets/detect', wrap(async (req) => {
   const { spreadsheetId, gid } = req.body || {}
-  const { tab, layout } = await detectTab(spreadsheetId, gid, { companyName: getSetting('companyName', '') })
+  const { tab, layout } = await detectTab(spreadsheetId, gid, { companyNames: getSetting('companyNames', []) })
   if (!layout.found) return { found: false, notes: layout.notes, tab: tab.title }
   return {
     found: true, sure: layout.sure, notes: layout.notes, tab: tab.title,
@@ -131,6 +131,11 @@ app.put('/api/settings', wrap(async (req) => {
   if (b.model !== undefined) { if (!String(b.model).trim()) throw new UserError('Enter a model name.'); setSetting('model', String(b.model).trim()) }
   if (b.markerNotFound !== undefined) setSetting('markerNotFound', String(b.markerNotFound))
   if (b.markerEmpty !== undefined) setSetting('markerEmpty', String(b.markerEmpty))
+  if (b.companyNames !== undefined) setSetting('companyNames', String(b.companyNames).split(',').map((x) => x.trim()).filter(Boolean).slice(0, 10))
+  if (b.timeZone !== undefined) {
+    try { new Intl.DateTimeFormat('en-GB', { timeZone: String(b.timeZone) }) } catch { throw new UserError('That time zone is not recognised. Use a name like Asia/Kolkata.') }
+    setSetting('timeZone', String(b.timeZone))
+  }
   if (b.notifications) {
     const n = getSetting('notifications', {})
     const x = b.notifications
@@ -408,10 +413,10 @@ app.post('/api/assessments/:id/pending-tab', wrap(async (req) => {
   if (!m) throw new UserError('Pick the master sheet in Settings first.')
   const qs = db.prepare("SELECT * FROM questions WHERE assessment_id = ? AND status IN ('not_found','empty_master') AND pending_exported_at IS NULL ORDER BY row").all(a.id)
   if (!qs.length) return { ok: true, added: 0 }
-  const cols = ['Client', 'Cell', 'Question', 'Status', 'Added At']
+  const cols = ['Questions', 'Comment', 'Client Cell', 'Status', 'Added At']
   const gid = await ensureTab(m.spreadsheetId, 'Pending answers', cols)
   const stamp = now()
-  await appendRows(m.spreadsheetId, gid, qs.map((q) => ({ Client: a.client_name, Cell: q.cell, Question: q.text, Status: q.status === 'empty_master' ? 'Empty in master' : 'Not Found', 'Added At': stamp.slice(0, 10) })))
+  await appendRows(m.spreadsheetId, gid, qs.map((q) => ({ Questions: q.text, Comment: a.client_name, 'Client Cell': q.cell, Status: q.status === 'empty_master' ? 'Empty in master' : 'Not Found', 'Added At': trackerTime(stamp) })))
   const up = db.prepare('UPDATE questions SET pending_exported_at = ? WHERE id = ?')
   for (const q of qs) up.run(stamp, q.id)
   return { ok: true, added: qs.length, url: sheetUrl(m.spreadsheetId, gid) }

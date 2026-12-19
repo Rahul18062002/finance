@@ -115,23 +115,32 @@ export function looksLikeSection(text) {
  * grid: { [col]: Map(row -> text) } covering rows 1..maxRow.
  * Returns the detected layout with a `sure` flag and plain-language notes on what was unsure.
  */
-export function detectLayout(grid, { maxRow, companyName = '' } = {}) {
+export function detectLayout(grid, { maxRow, companyNames = [] } = {}) {
   const cols = Object.keys(grid).sort((a, b) => colToNum(a) - colToNum(b))
   const notes = []
-  const company = String(companyName || '').trim()
-  const aHeader = company ? new RegExp(`${A_HEADER.source}|${company.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.{0,20}respons`, 'i') : A_HEADER
+  const names = (Array.isArray(companyNames) ? companyNames : String(companyNames || '').split(','))
+    .map((n) => n.trim()).filter(Boolean).map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const ours = names.length ? new RegExp(`\\b(${names.join('|')})\\b`, 'i') : null
+  const isAnswerHeader = (v) => A_HEADER.test(v) || (ours && ours.test(v) && /respons|answer|remark/i.test(v))
+  // How strongly a header says "our answers go here": our company/product name > "<Name> Responses" > plain "Response".
+  const answerScore = (v) => {
+    if (ours && ours.test(v)) return 3
+    const m = v.match(/^\s*([A-Za-z0-9&.\- ]+?)['’]?s?\s+(responses?|answers?|remarks)\s*$/i)
+    if (m && !/^(vendor|client|supplier|your|the|customer|third[- ]party)$/i.test(m[1].trim())) return 2
+    return 1
+  }
 
   // 1. Header row: the first row (top 40) with a question-like header, best when it also has an answer-like header.
   let header = null
   for (let r = 1; r <= Math.min(40, maxRow); r++) {
-    let q = null, a = null
+    let q = null, a = false
     for (const c of cols) {
       const v = (grid[c].get(r) || '').trim()
       if (!v || v.length > 60) continue
       if (!q && Q_HEADER.test(v) && !A_HEADER.test(v)) q = c
-      else if (aHeader.test(v) && (!q || colToNum(c) > colToNum(q))) a = a || c
+      else if (q && isAnswerHeader(v)) a = true
     }
-    if (q) { const score = a ? 2 : 1; if (!header || score > header.score) header = { row: r, q, a, score } }
+    if (q) { const score = a ? 2 : 1; if (!header || score > header.score) header = { row: r, q, score } }
     if (header?.score === 2) break
   }
 
@@ -152,22 +161,30 @@ export function detectLayout(grid, { maxRow, companyName = '' } = {}) {
   if (!qRows.length) return { found: false, sure: false, notes: ['We could not find any questions on this tab.'] }
   const startRow = qRows[0]
   const endRow = qRows[qRows.length - 1]
+  const filledShare = (c) => qRows.filter((r) => (grid[c]?.get(r) || '').trim()).length / qRows.length
 
-  // 4. Answer column: header match right of the questions, else the first mostly empty column to the right.
-  let aCol = header && header.a && colToNum(header.a) > colToNum(qCol) ? header.a : null
-  if (!aCol && headerRow) {
-    for (const c of cols) {
-      if (colToNum(c) <= colToNum(qCol)) continue
-      const v = (grid[c].get(headerRow) || '').trim()
-      if (v && aHeader.test(v)) { aCol = c; break }
+  // 4. Answer column: the best answer-like header right of the questions (ties go to the emptier column),
+  //    else the first mostly empty column to the right.
+  let aCol = null, aSure = false
+  if (headerRow) {
+    const cands = cols.filter((c) => colToNum(c) > colToNum(qCol))
+      .map((c) => ({ c, v: (grid[c].get(headerRow) || '').trim() }))
+      .filter((x) => x.v && isAnswerHeader(x.v))
+      .map((x) => ({ ...x, score: answerScore(x.v), filled: filledShare(x.c) }))
+      .sort((x, y) => y.score - x.score || x.filled - y.filled || colToNum(x.c) - colToNum(y.c))
+    if (cands.length) {
+      aCol = cands[0].c
+      const runnerUp = cands[1]
+      aSure = cands[0].score === 3 || !runnerUp || cands[0].score > runnerUp.score
+      if (!aSure) notes.push(`More than one column looks like a response column (${cands.map((x) => `${x.c} “${x.v}”`).join(', ')}). We picked ${aCol}; please check. Adding your company or product name in Settings makes this certain.`)
+      else if (runnerUp) notes.push(`Column ${runnerUp.c} (“${runnerUp.v}”) looks like the client's own response column, so we left it alone.`)
     }
   }
   if (!aCol) {
     const right = cols.filter((c) => colToNum(c) > colToNum(qCol))
     for (const c of right) {
-      const filled = qRows.filter((r) => (grid[c].get(r) || '').trim()).length
       const hdr = headerRow ? (grid[c].get(headerRow) || '').trim() : ''
-      if (filled / qRows.length <= 0.2 && !hdr) { aCol = c; break }
+      if (filledShare(c) <= 0.2 && !hdr) { aCol = c; break }
     }
     if (!aCol) aCol = numToCol((right.length ? colToNum(right[right.length - 1]) : colToNum(qCol)) + 1)
     notes.push(`We didn't find a "Response" header, so answers will go in the first mostly empty column to the right (column ${aCol}).`)
@@ -175,7 +192,7 @@ export function detectLayout(grid, { maxRow, companyName = '' } = {}) {
 
   const questions = qRows.map((r) => ({ row: r, cell: `${qCol}${r}`, text: grid[qCol].get(r).trim(), existing: (grid[aCol]?.get(r) || '').trim() }))
   const skippedLabels = [...grid[qCol].entries()].filter(([r, v]) => r > headerRow && r >= startRow && r <= endRow && looksLikeSection(v)).length
-  const sure = !!(header && header.q === qCol && header.a === aCol)
+  const sure = !!(header && header.q === qCol && aSure)
   if (!header) notes.push("We couldn't find the table's header row.")
   return {
     found: true, sure, notes, headerRow: headerRow || null, qCol, aCol, startRow, endRow,

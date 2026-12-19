@@ -41,7 +41,7 @@ test('no answer header: first mostly empty column to the right, flagged unsure',
 
 test('"<Company> Responses" header', () => {
   const B = { 3: 'Control', 4: 'Do you encrypt backups at rest?', 5: 'Is MFA enforced for admins?' }, E = { 3: 'Walkover Responses' }, C = { 3: 'Client notes', 4: 'x' }
-  const L = detectLayout(grid({ B, C, E }), { maxRow: 10, companyName: 'Walkover' })
+  const L = detectLayout(grid({ B, C, E }), { maxRow: 10, companyNames: ['Walkover'] })
   assert.equal(L.qCol, 'B'); assert.equal(L.aCol, 'E'); assert.equal(L.sure, true)
 })
 
@@ -75,4 +75,30 @@ test('validation: exact keys, real master keys or Not Found; anything else becom
   assert.equal(validate('not json', keys, master).ok, false)
   assert.equal(validate(null, keys, master).map.B9, 'Not Found')
   assert.deepEqual(validate('{"B9":"B2","B10":"B3","B11":"Not Found"}', keys, master).ok, true)
+})
+
+test("the Testing Sheet layout: client 'Response' in C, our 'MSG91 Responses' in G", () => {
+  const A = { 1: '#', 2: '1', 3: '2', 4: '3', 5: '4', 6: '5', 8: 'Domain' }
+  const B = { 1: 'General', 2: 'Vendor Full Name', 3: 'Authorized SPOC Name', 4: 'Email Address', 5: 'Mobile No', 6: 'Product/Service Name', 8: 'Question' }
+  const C = { 1: 'Vendor Response', 2: 'Walkover Web Solutions Pvt Ltd', 3: 'Hardik Menghani', 4: 'tiger@msg91.com', 5: '8889500122', 6: 'MSG91', 8: 'Response' }
+  const D = { 8: 'Evidence' }, E = { 8: 'Comments' }, F = { 8: 'Leegality Questions' }, G = { 8: 'MSG91 Responses' }
+  for (let r = 9; r <= 81; r++) {
+    A[r] = 'Data Shared'
+    B[r] = r === 10 ? 'Please specify the data that is collected by the vendor to provide its service from the options below.\n\n1. Personal information\n2. Financial data' : `How does the vendor handle control ${r}?`
+    if (r % 3 === 0) C[r] = 'AWS'
+    if (r % 5 === 0) F[r] = 'Please specify.'
+  }
+  const L = detectLayout(grid({ A, B, C, D, E, F, G }), { maxRow: 100 })
+  assert.equal(L.qCol, 'B'); assert.equal(L.aCol, 'G'); assert.equal(L.headerRow, 8)
+  assert.equal(L.startRow, 9); assert.equal(L.endRow, 81); assert.equal(L.questions.length, 73)
+  assert.equal(L.sure, true)
+  const withName = detectLayout(grid({ A, B, C, D, E, F, G }), { maxRow: 100, companyNames: 'Walkover, MSG91' })
+  assert.equal(withName.aCol, 'G'); assert.equal(withName.sure, true)
+})
+
+test('two plain response columns: picks the emptier one and says it is unsure', () => {
+  const B = { 2: 'Question' }, C = { 2: 'Response' }, D = { 2: 'Answer' }
+  for (let r = 3; r <= 12; r++) { B[r] = `Do you rotate key ${r}?`; C[r] = 'client text' }
+  const L = detectLayout(grid({ B, C, D }), { maxRow: 20 })
+  assert.equal(L.aCol, 'D'); assert.equal(L.sure, false)
 })

@@ -35,7 +35,7 @@ export async function readMaster(master) {
 }
 
 /** Detects the layout of a tab: reads columns A.. (up to 26) for the first rows. */
-export async function detectTab(spreadsheetId, gid, { companyName } = {}) {
+export async function detectTab(spreadsheetId, gid, { companyNames } = {}) {
   const tabs = await listTabs(spreadsheetId)
   const tab = tabs.find((t) => t.gid === String(gid))
   if (!tab) throw new UserError("We couldn't find that tab in the spreadsheet.")
@@ -45,7 +45,7 @@ export async function detectTab(spreadsheetId, gid, { companyName } = {}) {
   const used = cols.filter((c) => grid[c].size > 0)
   const lastUsed = used.length ? colToNum(used[used.length - 1]) : 1
   for (const c of cols) if (colToNum(c) > lastUsed + 1) delete grid[c]
-  return { tab, layout: detectLayout(grid, { maxRow, companyName }) }
+  return { tab, layout: detectLayout(grid, { maxRow, companyNames }) }
 }
 
 /** Creates the question rows and batches for an assessment (once). */
