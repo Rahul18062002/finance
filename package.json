@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node server/index.js",
-    "test": "node --env-file-if-exists=.env --test test/unit.test.js test/flow.test.js",
+    "test": "node --env-file-if-exists=.env --test test/unit.test.js test/migrate.test.js test/flow.test.js",
     "dev": "node --env-file=.env server/index.js"
   },
   "dependencies": {

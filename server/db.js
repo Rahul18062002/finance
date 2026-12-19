@@ -9,7 +9,7 @@ export const db = new DatabaseSync(path.join(dir, 'assessmentflow.db'))
 db.exec('PRAGMA journal_mode=WAL')
 db.exec('PRAGMA foreign_keys=ON')
 
-db.exec(`
+const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS connections (
@@ -49,7 +49,12 @@ CREATE TABLE IF NOT EXISTS assessments (
   tracker_row INTEGER,
   created_at TEXT NOT NULL,
   processed_at TEXT,
-  completed_at TEXT
+  completed_at TEXT,
+  kind TEXT NOT NULL DEFAULT 'sheet', -- sheet | xlsx | csv | docx | pdf | paste | gdoc | email | slack
+  kb_id INTEGER,
+  upload_id TEXT,
+  meta TEXT,                      -- per kind: email thread, Slack thread, doc id, file sheet name…
+  extra_emails TEXT               -- extra recipients for this assessment only
 );
 
 CREATE TABLE IF NOT EXISTS questions (
@@ -65,6 +70,10 @@ CREATE TABLE IF NOT EXISTS questions (
   batch_no INTEGER,
   master_action TEXT,             -- added | filled
   pending_exported_at TEXT,
+  loc TEXT,                       -- where the question sits in a file (docx paragraph or table cell)
+  applied_at TEXT,
+  apply_error TEXT,
+  kb_action_error TEXT,
   UNIQUE (assessment_id, cell)
 );
 
@@ -174,22 +183,49 @@ CREATE TABLE IF NOT EXISTS tracker_events (
   row INTEGER,
   outcome TEXT
 );
-`)
+`
+db.exec(SCHEMA)
+reconcile()
 
-// Columns added after the first release.
-const addColumn = (table, col, type) => {
-  const has = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col)
-  if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`)
+/**
+ * Brings every table to the shape in SCHEMA, whatever version created the database file (CREATE TABLE IF NOT
+ * EXISTS leaves an older table as it was). An empty table that differs is recreated. A table with rows is
+ * rebuilt with its rows copied; if that copy is impossible, the missing columns are added instead.
+ */
+function reconcile() {
+  const ref = new DatabaseSync(':memory:')
+  ref.exec(SCHEMA)
+  const want = ref.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all()
+  const cols = (d, t) => d.prepare(`PRAGMA table_info("${t}")`).all()
+  db.exec('PRAGMA foreign_keys=OFF')
+  try {
+    for (const { name, sql } of want) {
+      const have = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)
+      const body = (x) => x.replace(/^CREATE TABLE\s+"?\w+"?/i, '').trim()
+      if (!have || body(have.sql) === body(sql)) continue
+      const target = cols(ref, name), current = cols(db, name)
+      const common = target.map((c) => c.name).filter((n) => current.some((c) => c.name === n))
+      const rows = db.prepare(`SELECT COUNT(*) n FROM "${name}"`).get().n
+      try {
+        tx(() => {
+          db.exec(`DROP TABLE IF EXISTS "_new_${name}"`)
+          db.exec(sql.replace(/^CREATE TABLE\s+"?\w+"?/i, `CREATE TABLE "_new_${name}"`))
+          if (rows && common.length) db.exec(`INSERT INTO "_new_${name}" (${common.map((c) => `"${c}"`).join(', ')}) SELECT ${common.map((c) => `"${c}"`).join(', ')} FROM "${name}"`)
+          db.exec(`DROP TABLE "${name}"`)
+          db.exec(`ALTER TABLE "_new_${name}" RENAME TO "${name}"`)
+        })
+        console.log(`[db] ${name}: updated to the current shape${rows ? ` (${rows} rows kept)` : ''}`)
+      } catch (e) {
+        // Rows that don't fit the new shape: keep them and add what is missing.
+        for (const c of target) {
+          if (current.some((x) => x.name === c.name)) continue
+          db.exec(`ALTER TABLE "${name}" ADD COLUMN "${c.name}" ${c.type || 'TEXT'}${c.dflt_value != null ? ` DEFAULT ${c.dflt_value}` : ''}`)
+        }
+        console.warn(`[db] ${name}: could not rebuild (${e.message}); added missing columns`)
+      }
+    }
+  } finally { db.exec('PRAGMA foreign_keys=ON'); ref.close() }
 }
-addColumn('assessments', 'kind', "TEXT NOT NULL DEFAULT 'sheet'") // sheet | xlsx | csv | docx | pdf | paste | gdoc | email | slack
-addColumn('assessments', 'kb_id', 'INTEGER')
-addColumn('assessments', 'upload_id', 'TEXT')
-addColumn('assessments', 'meta', 'TEXT')           // per kind: email thread, Slack thread, doc id, file sheet name…
-addColumn('assessments', 'extra_emails', 'TEXT')   // extra recipients for this assessment only
-addColumn('questions', 'loc', 'TEXT')              // where the question sits in a file (docx paragraph or table cell)
-addColumn('questions', 'applied_at', 'TEXT')
-addColumn('questions', 'apply_error', 'TEXT')
-addColumn('questions', 'kb_action_error', 'TEXT')
 
 export const now = () => new Date().toISOString()
 
