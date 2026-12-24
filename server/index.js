@@ -735,10 +735,10 @@ app.post('/api/questions/:id/master', wrap(async (req) => {
 app.get('/api/pending', wrap(async (req) => ({ groups: P.groups({ client: req.query.client, type: req.query.type, search: req.query.search, assessmentId: req.query.assessmentId }), clients: [...new Set(P.groups().flatMap((g) => g.clients))].sort(), kbs: KB.listKbs().map(KB.kbView) })))
 app.put('/api/pending/draft', wrap(async (req) => { P.saveDraft(req.body?.key, req.body?.answer, req.body?.addToKb !== false); return { ok: true, at: now() } }))
 app.get('/api/pending/suggest', wrap(async (req) => P.suggestions(String(req.query.key || ''))))
-app.post('/api/pending/plan', wrap(async (req) => { const p = await P.plan(req.body?.keys); delete p._internal; return p }))
+app.post('/api/pending/plan', wrap(async (req) => { const p = await P.plan(req.body?.keys, { assessmentId: req.body?.assessmentId }); delete p._internal; return p }))
 app.post('/api/pending/apply', wrap(async (req) => {
   if (req.body?.confirm !== true) throw new UserError('Confirm before writing the answers.')
-  return P.apply(req.body?.keys, { overwrite: (req.body?.overwrite || []).map(Number) })
+  return P.apply(req.body?.keys, { overwrite: (req.body?.overwrite || []).map(Number), assessmentId: req.body?.assessmentId })
 }))
 app.post('/api/pending/export', wrap(async (req) => P.exportTab(req.body?.kbId)))
 app.post('/api/pending/import', wrap(async (req) => P.importTab(req.body?.kbId)))

@@ -41,8 +41,9 @@ function modal(title, fill) {
     const d = h(`<dialog class="wide"><div class="row between"><h2>${esc(title)}</h2><button class="ghost x" aria-label="Close">✕</button></div><div class="body"></div></dialog>`).firstChild
     document.body.append(d)
     const close = (v) => { d.close(); d.remove(); resolve(v) }
-    d.querySelector('.x').onclick = () => close(null)
-    d.addEventListener('cancel', () => { d.remove(); resolve(null) })
+    // data-saving: a write is running, so its result must not be hidden.
+    d.querySelector('.x').onclick = () => { if (!d.dataset.saving) close(null) }
+    d.addEventListener('cancel', (e) => { e.preventDefault(); if (!d.dataset.saving) close(null) })
     fill(d.querySelector('.body'), close)
     d.showModal()
   })
@@ -417,7 +418,7 @@ async function assessmentView(id) {
       $view.append(h(`<div class="notice ${a.status === 'Completed' || !unanswered.length ? 'ok' : 'warn'}"><div class="grow">
         ${a.status === 'Completed' ? `<b>Completed</b> ${fmt(a.completed_at)}.` : unanswered.length ? `<b>${plural(unanswered.length, 'question')} need${unanswered.length === 1 ? 's' : ''} a manual answer.</b> Answer them below or in Pending answers — answers go to the client${a.kind === 'sheet' ? ' sheet' : ''} and, if you choose, the knowledge base.` : '<b>Everything is answered.</b>'}
         <span class="small">Processed ${fmt(a.processed_at)}${a.skipped_existing ? ` · ${plural(a.skipped_existing, 'answer')} already there ${a.skipped_existing === 1 ? 'was' : 'were'} left alone` : ''}.</span></div>
-        <div class="row">${unanswered.length ? `<a class="btn primary" href="#/pending?client=${encodeURIComponent(a.client_name)}">Open in Pending answers</a>` : ''}${a.kind === 'sheet' && unanswered.length ? '<button id="sync">Check the sheet for answers</button>' : ''}</div></div>`))
+        <div class="row">${unanswered.length ? '<button class="primary" id="fillMissing">Fill missing answers</button>' : ''}${a.kind === 'sheet' && unanswered.length ? '<button id="sync">Check the sheet for answers</button>' : ''}</div></div>`))
     }
 
     // review workspace
@@ -482,10 +483,83 @@ async function assessmentView(id) {
     }
     if (active) poll = setTimeout(render, 2500)
     else refreshSide()
+    // Finished with gaps: ask for the missing answers first. "Later" keeps it closed for this browser session.
+    $view.querySelector('#fillMissing')?.addEventListener('click', () => fillMissing(a, d.kb, render))
+    if (a.status === 'Answered' && !active && unanswered.length && !sessionStorage.getItem(`later-${a.id}`) && !document.querySelector('dialog[open]')) fillMissing(a, d.kb, render)
   }
   await render()
 }
 const EVENT_LABEL = { all: 'All answered', manual: 'Manual answers needed', failed: 'Assessment failed', applied: 'Manual answers applied', started: 'Assessment started', digest: 'Daily summary' }
+
+/** The popup with every Not Found / empty question of one assessment. Save writes the client and the knowledge base. */
+async function fillMissing(a, kb, rerender) {
+  const p = await api(`/api/pending?assessmentId=${a.id}`).catch((e) => { toast(e.message, true); return null })
+  if (!p?.groups.length || location.hash.split('?')[0] !== `#/a/${a.id}` || document.querySelector('dialog[open]')) return
+  const place = { sheet: 'the client sheet', gdoc: 'the client doc', email: 'the email thread', slack: 'the Slack thread' }[a.kind] || 'this assessment'
+  const kbName = kb?.name || 'knowledge base'
+  const jobs = new Map() // key -> { timer, saving }
+  const later = () => sessionStorage.setItem(`later-${a.id}`, '1')
+  const saved = await modal(`${plural(p.groups.length, 'question')} need${p.groups.length === 1 ? 's' : ''} your answer`, (body, close) => {
+    body.append(h(`<div><p class="muted">No approved answer was found for ${p.groups.length === 1 ? 'this question' : 'these questions'} from <b>${esc(a.client_name)}</b>. Save writes your answers to ${place} and to the knowledge base “${esc(kbName)}”, so they are answered automatically next time.</p>
+      <div class="scroll fill">${p.groups.map((g, i) => `<div class="fillq" data-i="${i}"><div class="row between" style="align-items:flex-start;flex-wrap:nowrap"><label class="q grow" for="fill${i}">${i + 1}. ${esc(g.text)}</label>${g.types.map(qchip).join(' ')}</div>
+        <textarea id="fill${i}" placeholder="Write the answer…">${esc(g.draft)}</textarea>
+        <div class="row between"><label class="row small" style="margin:0;font-weight:500">${sw('kb', g.addToKb)} Save in the knowledge base</label><button type="button" class="ghost sug">Suggest</button></div><div class="sg"></div></div>`).join('')}</div>
+      <div class="msg"></div>
+      <div class="row between" style="margin-top:14px"><span class="small muted count"></span><div class="row"><button type="button" class="later">Later</button><button type="button" class="primary save">Save answers</button></div></div></div>`))
+    const cards = [...body.querySelectorAll('.fillq')]
+    const val = (c) => c.querySelector('textarea').value.trim()
+    const count = () => { const n = cards.filter(val).length; body.querySelector('.count').textContent = `${n} of ${cards.length} answered${n && n < cards.length ? ' · the rest stay in Pending answers' : ''}`; body.querySelector('.save').disabled = !n }
+    const draft = (c) => {
+      const g = p.groups[Number(c.dataset.i)], j = jobs.get(g.key) || {}
+      clearTimeout(j.timer)
+      j.saving = (j.saving || Promise.resolve()).catch(() => {}).then(() => api('/api/pending/draft', { method: 'PUT', body: { key: g.key, answer: c.querySelector('textarea').value, addToKb: c.querySelector('[name=kb]').checked } }))
+      jobs.set(g.key, j)
+      return j.saving
+    }
+    cards.forEach((c) => {
+      const g = p.groups[Number(c.dataset.i)], ta = c.querySelector('textarea')
+      ta.oninput = () => { count(); const j = jobs.get(g.key) || {}; clearTimeout(j.timer); j.timer = setTimeout(() => draft(c).catch(() => {}), 600); jobs.set(g.key, j) }
+      c.querySelector('[name=kb]').onchange = () => draft(c).catch((e) => toast(e.message, true))
+      c.querySelector('.sug').onclick = (ev) => busy(ev.currentTarget, async () => {
+        const list = await api(`/api/pending/suggest?key=${encodeURIComponent(g.key)}`), sg = c.querySelector('.sg')
+        sg.innerHTML = list.length ? list.map((x, i) => `<div class="sugg"><div class="row between"><span class="small muted">Row ${x.row} · ${esc(x.question.slice(0, 120))}</span><button type="button" class="ghost" data-s="${i}">Use</button></div><div class="a">${esc(x.answer.slice(0, 400))}</div></div>`).join('') : '<p class="small muted">No close answers in the knowledge base.</p>'
+        sg.querySelectorAll('[data-s]').forEach((b) => (b.onclick = () => { ta.value = list[Number(b.dataset.s)].answer; ta.oninput(); ta.focus() }))
+      })
+    })
+    count()
+    body.querySelector('.later').onclick = () => close(null)
+    body.querySelector('.save').onclick = (ev) => busy(ev.currentTarget, async () => {
+      const lock = (on) => body.querySelectorAll('textarea, input, .later, .sug').forEach((x) => (x.disabled = on))
+      const dlg = body.closest('dialog')
+      lock(true); dlg.dataset.saving = '1'
+      try {
+        await Promise.all(cards.map(draft)) // the server saves from the drafts, so they must all be in first
+        const keys = cards.filter(val).map((c) => p.groups[Number(c.dataset.i)].key)
+        const scope = { keys, assessmentId: a.id }
+        const plan = await api('/api/pending/plan', { method: 'POST', body: scope })
+        let overwrite = []
+        if (plan.conflicts.length) {
+          const yes = await confirmDialog(`${plural(plan.conflicts.length, 'cell')} already ${plan.conflicts.length === 1 ? 'has' : 'have'} text`, `Someone typed in the client sheet since it was processed:<br>${plan.conflicts.slice(0, 10).map((c) => `<b>${esc(c.cell)}</b> “${esc(c.current.slice(0, 100))}”`).join('<br>')}${plan.conflicts.length > 10 ? `<br>…and ${plan.conflicts.length - 10} more` : ''}<br><br>Replace with your answers? Cancel changes nothing.`, 'Replace', true)
+          if (!yes) return
+          overwrite = plan.conflicts.map((c) => c.id)
+        }
+        const r = await api('/api/pending/apply', { method: 'POST', body: { ...scope, confirm: true, overwrite } })
+        const bad = r.clients.find((c) => c.error)
+        if (bad) { body.querySelector('.msg').innerHTML = `<div class="notice bad" style="margin-top:12px"><div class="grow"><b>The answers were not written to ${place}.</b> ${esc(bad.error)}<div class="small">Nothing you typed is lost. Try Save again.</div></div></div>`; return }
+        close(r)
+      } finally { delete dlg.dataset.saving; if (body.isConnected) { lock(false); setTimeout(count) } }
+    })
+  })
+  // Closed without saving: drafts are kept, and it doesn't open by itself again.
+  if (!saved) { later(); return }
+  const n = saved.clients.reduce((t, c) => t + c.written, 0), k = saved.kb[0]
+  if (k?.error) {
+    const again = await confirmDialog('The knowledge base was not updated', `Your ${plural(n, 'answer')} reached ${place}, but saving to “${esc(kbName)}” failed: ${esc(k.error)}`, 'Try again')
+    if (again) try { const x = await api(`/api/assessments/${a.id}/sync-to-kb`, { method: 'POST', body: { confirm: true, ids: k.failedIds || [] } }); toast(`Knowledge base: ${x.added} added, ${x.filled} filled.`) } catch (e) { toast(e.message, true) }
+  } else toast(`Saved ${plural(n, 'answer')} to ${place}${k ? ` · knowledge base: ${k.added} added, ${k.filled} filled${k.skipped.length ? `, ${k.skipped.length} already there` : ''}` : ''}.`)
+  if (saved.clients.length) later() // questions left blank stay reachable from the page and Pending answers
+  rerender()
+}
 
 function questionDetail(q, a, d, rerender) {
   const el = h(`<div><div class="row between"><span class="mono">${esc(q.cell)}${a.kind === 'sheet' || a.kind === 'xlsx' || a.kind === 'csv' ? ` · row ${q.row}` : ''}</span>${qchip(q.status)}</div>
@@ -684,7 +758,7 @@ async function reviewAndApply() {
     body.append(h(`<p><b>${plural(written, 'answer')}</b> written to the clients.${r.kb.map((k) => ` ${esc(k.name)}: ${plural(k.added || 0, 'row')} added, ${k.filled || 0} filled.`).join('')}</p>
       ${r.skipped.length ? `<p class="small muted">${plural(r.skipped.length, 'cell')} skipped because ${r.skipped.length === 1 ? 'it' : 'they'} already had text — still in Pending answers.</p>` : ''}
       ${r.kb.flatMap((k) => k.skipped || []).length ? `<p class="small muted">${r.kb.flatMap((k) => k.skipped || []).map(esc).join('<br>')}</p>` : ''}
-      ${errs.length ? `<div class="notice bad"><div class="grow">${errs.map(esc).join('<br>')}<div class="small">Those answers stay as drafts; apply again to retry.</div></div></div>` : ''}
+      ${errs.length ? `<div class="notice bad"><div class="grow">${errs.map(esc).join('<br>')}<div class="small">Answers that did not reach a client stay as drafts; apply again to retry. If only the knowledge base failed, open the assessment, pick the question and choose “Add to knowledge base”.</div></div></div>` : ''}
       <div class="row" style="justify-content:flex-end"><button class="primary ok">OK</button></div>`))
     body.querySelector('.ok').onclick = () => close(true)
   })

@@ -51,8 +51,8 @@ export async function suggestions(key) {
 }
 
 /** What "apply" would do, for the confirmation screen. Reads the client cells again to find conflicts. */
-export async function plan(keys) {
-  const all = groups()
+export async function plan(keys, { assessmentId } = {}) {
+  const all = groups({ assessmentId }) // one assessment only (its popup), or every client (the Pending answers page)
   const chosen = all.filter((g) => (keys?.length ? keys.includes(g.key) : true) && g.draft.trim())
   if (!chosen.length) throw new UserError('Write at least one answer first.')
   const byAssessment = new Map()
@@ -111,8 +111,8 @@ const getSettingMarkers = () => ({ notFound: getSetting('markerNotFound', ''), e
  * Applies drafts: writes each client (one request per sheet), then the knowledge bases (one fill request and
  * one add request each). overwrite: question ids whose non-empty client cell may be replaced.
  */
-export async function apply(keys, { overwrite = [] } = {}) {
-  const p = await plan(keys)
+export async function apply(keys, { overwrite = [], assessmentId } = {}) {
+  const p = await plan(keys, { assessmentId })
   const { byAssessment, kbAdds, kbFills, chosen } = p._internal
   const conflictIds = new Set(p.conflicts.map((c) => c.id))
   const results = { clients: [], kb: [], skipped: [] }
@@ -160,14 +160,20 @@ export async function apply(keys, { overwrite = [] } = {}) {
         for (const s of ad.skipped) r.skipped.push(`“${s.question.slice(0, 60)}” is already in row ${s.row}.`)
         markKb(adds.filter((x) => ad.added.some((w) => w.question === x.question)), 'added', chosen)
       }
-    } catch (e) { r.error = e.userMessage || 'Writing to the knowledge base failed.' }
+    } catch (e) {
+      r.error = e.userMessage || 'Writing to the knowledge base failed.'
+      // The questions whose answer still has to reach this knowledge base, so the screen can offer a retry.
+      const failed = new Set([...kbFills, ...kbAdds].filter((x) => x.kbId === kbId).map((x) => x.key))
+      r.failedIds = chosen.filter((g) => failed.has(g.key)).flatMap((g) => g.items.filter((i) => i.kbId === kbId).map((i) => i.id))
+    }
     results.kb.push(r)
   }
 
   // Drafts that were fully applied go away; afterwards: counts, tracker, deliveries, notifications, completion.
+  // A draft another client still waits for is kept.
+  const open = new Set(groups().map((g) => g.key))
   for (const g of chosen) {
-    const left = db.prepare(`SELECT COUNT(*) n FROM questions WHERE status IN ${OPEN} AND id IN (${g.items.map(() => '?').join(',')})`).get(...g.items.map((i) => i.id)).n
-    if (!left) db.prepare('DELETE FROM drafts WHERE key = ?').run(g.key)
+    if (!open.has(g.key)) db.prepare('DELETE FROM drafts WHERE key = ?').run(g.key)
   }
   for (const [id, applied] of appliedByAssessment) {
     const a = getAssessment(id)

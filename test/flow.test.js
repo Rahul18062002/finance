@@ -367,6 +367,30 @@ test('Slack intake: a question in the channel gets a thread reply; a pending ans
   assert.ok(later)
 })
 
+test('missing-answers popup: saves one assessment only, to the client and the knowledge base; a KB failure can be retried', async () => {
+  const make = async (clientName, questions) => (await finished((await ok('/api/assessments', { method: 'POST', body: { clientName, kind: 'paste', questions } })).id)).assessment.id
+  const one = await make('Popup One', ['Which mascot represents your brand?', 'How many lighthouses do you operate?'])
+  const two = await make('Popup Two', ['Which mascot represents your brand?'])
+  const mine = (await ok(`/api/pending?assessmentId=${one}`)).groups
+  assert.equal(mine.length, 2); assert.ok(mine.every((g) => g.items.every((i) => i.assessmentId === one)))
+  const key = (t) => mine.find((g) => g.text.includes(t)).key
+  await ok('/api/pending/draft', { method: 'PUT', body: { key: key('mascot'), answer: 'A blue fox.' } })
+  const r = await ok('/api/pending/apply', { method: 'POST', body: { confirm: true, assessmentId: one, keys: [key('mascot')] } })
+  assert.deepEqual(r.clients, [{ client: 'Popup One', written: 1 }]); assert.equal(r.kb[0].added, 1)
+  assert.ok(Object.values((await fake()).sheets[KB_SHEET].tabs[0].cells).includes('A blue fox.'))
+  const other = (await ok(`/api/pending?assessmentId=${two}`)).groups
+  assert.equal(other.length, 1, 'the other client is untouched'); assert.equal(other[0].draft, 'A blue fox.', 'and its draft is ready')
+  assert.equal((await ok(`/api/pending?assessmentId=${one}`)).groups.length, 1, 'the blank one stays pending')
+  // The knowledge base write fails: the client answer is kept and the failed question can be retried.
+  await ok('/api/pending/draft', { method: 'PUT', body: { key: key('lighthouses'), answer: 'None at all.' } })
+  await ok('/__fake/fail-next', { method: 'POST', body: { key: 'Batch_Update_Cell_Values' } })
+  const f = await ok('/api/pending/apply', { method: 'POST', body: { confirm: true, assessmentId: one, keys: [key('lighthouses')] } })
+  assert.ok(f.kb[0].error); assert.equal(f.kb[0].failedIds.length, 1); assert.equal(f.clients[0].written, 1)
+  const again = await ok(`/api/assessments/${one}/sync-to-kb`, { method: 'POST', body: { confirm: true, ids: f.kb[0].failedIds } })
+  assert.equal(again.added, 1)
+  await ok(`/api/assessments/${one}`, { method: 'DELETE' }); await ok(`/api/assessments/${two}`, { method: 'DELETE' })
+})
+
 test('pending export to a "Pending answers" tab and import of answers typed there', async () => {
   const { id } = await ok('/api/assessments', { method: 'POST', body: { kind: 'paste', clientName: 'Export Co', text: 'Do you recycle office paper?' } })
   await finished(id)

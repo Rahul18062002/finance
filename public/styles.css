@@ -223,3 +223,5 @@ textarea.mono, .srow .body > textarea { width: 100% }
 @media (max-width: 600px) { .tiles { grid-template-columns: 1fr 1fr } .stickybar { flex-wrap: wrap } .kbtable td.a { min-width: 160px } }
 .ph { flex-wrap: wrap; gap: 4px 12px } .cols-2 > * { min-width: 0 }
 [hidden] { display: none !important }
+.fill { padding-right: 6px } .fillq { padding: 14px 0; border-top: 1px solid var(--line-2) } .fillq:first-child { border-top: 0; padding-top: 4px }
+.fillq .q { font-weight: 600; white-space: pre-wrap; margin: 0 } .fillq textarea { width: 100%; min-height: 72px; margin: 8px 0 }
