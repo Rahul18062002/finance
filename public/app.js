@@ -11,10 +11,14 @@ const chip = (status) => `<span class="chip s-${esc(status).replace(' ', '-')}">
 const qchip = (s) => `<span class="chip q-${s}">${STATUS[s] || s}</span>`
 const sw = (name, on, extra = '') => `<label class="switch"><input type="checkbox" name="${esc(name)}" ${on ? 'checked' : ''} ${extra}><i></i></label>`
 
+let page = 0 // counts page changes
 async function api(path, opts = {}) {
+  const from = page
   const res = await fetch(path, { ...opts, headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }, body: opts.body ? JSON.stringify(opts.body) : undefined })
   if (res.status === 401) { location.href = '/login'; throw new Error('Please sign in.') }
   const data = await res.json().catch(() => ({}))
+  // The reader moved on: a page that was still loading must not draw into the new one. Saves always carry on.
+  if (from !== page && !opts.method) return new Promise(() => {})
   if (!res.ok) throw new Error(data.error || 'Something went wrong. Please try again.')
   return data
 }
@@ -114,6 +118,7 @@ const routes = [
 let cleanup = null
 const query = () => new URLSearchParams((location.hash.split('?')[1]) || '')
 async function route() {
+  page++
   if (cleanup) { cleanup(); cleanup = null }
   document.querySelectorAll('dialog').forEach((d) => { if (d.open) d.close(); d.remove() })
   const hash = (location.hash || '#/').split('?')[0]
