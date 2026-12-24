@@ -4,6 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { db, now, getSetting, setSetting, tx } from './db.js'
 import { orgUser, APPS, saveConnection, connectionStatus, listPicker, UserError, getConnection, run, ACT, TRIGGERS, TRIGGER_IDS, viasocket } from './viasocket.js'
+import { checkSheet, recheck, layoutInput } from './detect.js'
 import { parseSheetLink, sheetUrl, listTabs, batchUpdate, detectTab } from './sheets.js'
 import { processAssessment, complete, getAssessment, recount, resumeInterrupted, isRunning, settings, insertQuestions, match, promptTemplate, NOT_FOUND } from './engine.js'
 import { trackerTime, EVENTS, PLACEHOLDERS, DEFAULT_TEMPLATES, rules, templates, recipients, render, sendEvent, saveRules, saveTemplate, retryMessage, messageLog, startDigest, mirrorTracker } from './notify.js'
@@ -139,16 +140,14 @@ app.post('/api/sheets/resolve', wrap(async (req) => {
   }
   return { spreadsheetId, tabs, gid: tab.gid, autoPicked }
 }))
-const layoutView = (tab, layout) => (!layout.found ? { found: false, notes: layout.notes, tab: tab.title } : {
-  found: true, sure: layout.sure, notes: layout.notes, tab: tab.title,
-  qCol: layout.qCol, aCol: layout.aCol, headerRow: layout.headerRow, startRow: layout.startRow, endRow: layout.endRow,
-  count: layout.questions.length, existingCount: layout.existingCount, skippedLabels: layout.skippedLabels,
-  headers: layout.headers, sample: layout.questions.slice(0, 5).map((q) => ({ cell: q.cell, text: q.text.slice(0, 200), existing: q.existing.slice(0, 80) }))
-})
 app.post('/api/sheets/detect', wrap(async (req) => {
   const { spreadsheetId, gid } = req.body || {}
-  const { tab, layout } = await detectTab(spreadsheetId, gid, { companyNames: getSetting('companyNames', []) })
-  return layoutView(tab, layout)
+  if (!spreadsheetId || gid == null) throw new UserError('Pick or paste the client sheet.')
+  return checkSheet(spreadsheetId, gid)
+}))
+app.post('/api/sheets/recheck', wrap(async (req) => {
+  if (!req.body?.spreadsheetId || req.body.gid == null) throw new UserError('Pick or paste the client sheet.')
+  return recheck(req.body)
 }))
 
 // ---------- settings ----------
@@ -317,7 +316,7 @@ app.post('/api/notify/preview', wrap(async (req) => {
   if (!EVENTS[event]) throw new UserError('Unknown event.')
   const a = event === 'digest' ? null : sampleAssessment(assessmentId)
   const list = event === 'digest' ? (await import('./notify.js')).waitingList(null) : sampleList(a)
-  const applied = event === 'applied' ? [{ text: 'Do you perform annual penetration tests by a third party?', answer: 'Yes — an independent firm tests us every year.' }] : []
+  const applied = event === 'applied' || (event === 'done' && !a?.id) ? [{ text: 'Do you perform annual penetration tests by a third party?', answer: 'Yes — an independent firm tests us every year.' }] : []
   const m = render(event, a, { tpl, list: list?.length ? list : sampleList({ id: 0, client_name: 'Example Client' }), applied })
   return { ...m, sample: !a?.id }
 }))
@@ -516,14 +515,14 @@ function createWithQuestions({ kind, clientName, questions, meta, kbId, source, 
   return id
 }
 /** Excel/CSV need the sheet and columns; Word and PDF bring their questions. */
-async function createFromUpload(up, { clientName, kind, meta = {}, kbId, source, sheet, qCol, aCol, startRow, endRow, existingMode = 'skip', extraEmails, questions }) {
+async function createFromUpload(up, { clientName, kind, meta = {}, kbId, source, sheet, qCol, aCol, startRow, endRow, existingMode = 'skip', extraEmails, questions, skipRows = [] }) {
   const parsed = up.parsed ? (typeof up.parsed === 'string' ? JSON.parse(up.parsed) : up.parsed) : up
   if (up.kind === 'xlsx' || up.kind === 'csv') {
     let s = parsed.sheets?.find((x) => x.name === (sheet || parsed.sheet)) || parsed.sheets?.[0]
     const L = { qCol: qCol || s?.qCol, aCol: aCol || s?.aCol, startRow: startRow || s?.startRow, endRow: endRow || s?.endRow }
     if (!s || !L.qCol || !L.aCol || !L.startRow) throw new UserError('We could not find the questions in this file. Pick the sheet and columns.')
     if (L.qCol === L.aCol) throw new UserError('Questions and answers must be in different columns.')
-    const rows = await fileSheetQuestions(up, { sheet: s.name, ...L })
+    const rows = (await fileSheetQuestions(up, { sheet: s.name, ...L })).filter((r) => !skipRows.includes(r.row))
     if (!rows.length) throw new UserError(`We found no questions in column ${L.qCol}, rows ${L.startRow}–${L.endRow}.`)
     const id = createAssessment({ kind: kind || up.kind, clientName, uploadId: up.id, sheetTitle: s.name, qCol: L.qCol, aCol: L.aCol, startRow: L.startRow, endRow: L.endRow, existingMode, meta: { ...meta, sheet: s.name }, kbId, source, extraEmails })
     insertQuestions(getAssessment(id), rows)
@@ -547,21 +546,19 @@ app.post('/api/assessments', wrap(async (req) => {
   const extraEmails = b.extraEmails ? emails(b.extraEmails) : []
   const common = { clientName, kbId: b.kbId || null, existingMode, extraEmails }
   const kind = b.kind || 'sheet'
+  // Section headings the user agreed to leave out.
+  const skipRows = (Array.isArray(b.skipRows) ? b.skipRows : []).map(Number).filter(Number.isInteger).slice(0, 2000)
   let id
   if (kind === 'sheet') {
     if (!b.spreadsheetId || b.gid == null) throw new UserError('Pick or paste the client sheet.')
-    const qCol = String(b.qCol || '').toUpperCase(), aCol = String(b.aCol || '').toUpperCase()
-    if (!/^[A-Z]{1,2}$/.test(qCol) || !/^[A-Z]{1,2}$/.test(aCol)) throw new UserError('Choose the question and answer columns.')
-    if (qCol === aCol) throw new UserError('Questions and answers must be in different columns.')
-    const startRow = Number(b.startRow), endRow = Number(b.endRow)
-    if (!Number.isInteger(startRow) || !Number.isInteger(endRow) || startRow < 1 || endRow < startRow) throw new UserError('Check the start and end rows.')
-    id = createAssessment({ ...common, kind: 'sheet', spreadsheetId: b.spreadsheetId, spreadsheetName: b.spreadsheetName, gid: b.gid, sheetTitle: b.sheetTitle, qCol, aCol, startRow, endRow, headerRow: b.headerRow })
+    const L = layoutInput(b)
+    id = createAssessment({ ...common, kind: 'sheet', spreadsheetId: b.spreadsheetId, spreadsheetName: b.spreadsheetName, gid: b.gid, sheetTitle: b.sheetTitle, ...L, headerRow: b.headerRow, meta: skipRows.length ? { skipRows } : null })
   } else if (kind === 'file') {
     const up = getUpload(b.uploadId)
     if (!up) throw new UserError('The uploaded file has expired. Upload it again.')
     const startRow = b.startRow ? Number(b.startRow) : undefined, endRow = b.endRow ? Number(b.endRow) : undefined
     if (startRow && endRow && endRow < startRow) throw new UserError('Check the start and end rows.')
-    id = await createFromUpload(up, { ...common, sheet: b.sheet, qCol: b.qCol ? String(b.qCol).toUpperCase() : undefined, aCol: b.aCol ? String(b.aCol).toUpperCase() : undefined, startRow, endRow, questions: Array.isArray(b.questions) ? b.questions : undefined, source: 'app' })
+    id = await createFromUpload(up, { ...common, sheet: b.sheet, qCol: b.qCol ? String(b.qCol).toUpperCase() : undefined, aCol: b.aCol ? String(b.aCol).toUpperCase() : undefined, startRow, endRow, questions: Array.isArray(b.questions) ? b.questions : undefined, source: 'app', skipRows })
   } else if (kind === 'paste') {
     const qs = Array.isArray(b.questions) ? b.questions.map(String).filter((x) => x.trim()) : (b.useAI ? await extractQuestions(b.text) : pastedQuestions(b.text))
     if (!qs.length) throw new UserError('Paste at least one question.')
@@ -661,7 +658,7 @@ app.post('/api/assessments/:id/notify', wrap(async (req) => {
   const a = getAssessment(Number(req.params.id))
   if (!a) throw new UserError('That assessment no longer exists.')
   const event = req.body?.event
-  if (!['all', 'manual', 'failed', 'started'].includes(event)) throw new UserError('Pick a message to send.')
+  if (!['all', 'done', 'manual', 'failed', 'started'].includes(event)) throw new UserError('Pick a message to send.')
   const channels = (req.body?.channels || ['email', 'slack']).filter((c) => ['email', 'slack'].includes(c))
   return sendEvent(a, event, { once: false, channels })
 }))
@@ -710,7 +707,9 @@ app.post('/api/questions/:id/answer', wrap(async (req) => {
   await mirrorTracker(getAssessment(a.id))
   if (wasOpen && ['slack', 'email', 'gdoc'].includes(a.kind)) deliver(getAssessment(a.id), 'manual', [{ text: q.text, answer }]).catch(() => {})
   // When the original gap was "empty in KB", the KB action fills that row; otherwise it appends a new row.
-  return { ok: true, masterAction: q.master_action ? null : (q.status === 'empty_master' && q.master_key ? 'fill' : (req.body?.masterKey ? null : 'add')), remaining: db.prepare("SELECT COUNT(*) n FROM questions WHERE assessment_id = ? AND status IN ('not_found','empty_master')").get(a.id).n }
+  const remaining = db.prepare("SELECT COUNT(*) n FROM questions WHERE assessment_id = ? AND status IN ('not_found','empty_master')").get(a.id).n
+  if (wasOpen && !remaining) await complete(a.id) // the last gap: tell the team, as the popup does
+  return { ok: true, masterAction: q.master_action ? null : (q.status === 'empty_master' && q.master_key ? 'fill' : (req.body?.masterKey ? null : 'add')), remaining }
 }))
 app.post('/api/questions/:id/master', wrap(async (req) => {
   const { q, a } = qWithA(req.params.id)
@@ -773,6 +772,7 @@ if (process.env.AF_FAKE === '1') {
   app.post('/__fake/reset-outbox', (req, res) => { fake.state.outbox = []; res.json({ ok: true }) })
   app.post('/__fake/set-cell', (req, res) => { const t = fake.state.sheets[req.body.sheet].tabs.find((x) => x.gid === String(req.body.gid)); t.cells[req.body.cell] = req.body.value; res.json({ ok: true }) })
   app.post('/__fake/fail-next', (req, res) => { fake.state.failNext = req.body.key; res.json({ ok: true }) })
+  app.post('/__fake/ai-layout', (req, res) => { fake.state.aiLayout = req.body; res.json({ ok: true }) })
 }
 
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, '../public/index.html')))

@@ -50,7 +50,7 @@ export async function parseFile(kind, buf, { companyNames = getSetting('companyN
       const L = detectLayout(s.grid.grid, { maxRow: s.grid.maxRow, companyNames })
       return {
         name: s.name, found: L.found, sure: L.sure, notes: L.notes, qCol: L.qCol, aCol: L.aCol, headerRow: L.headerRow, startRow: L.startRow, endRow: L.endRow,
-        count: L.questions?.length || 0, existingCount: L.existingCount || 0, skippedLabels: L.skippedLabels || 0, headers: L.headers || {},
+        count: L.questions?.length || 0, existingCount: L.existingCount || 0, headings: L.headings || [], headers: L.headers || {},
         sample: (L.questions || []).slice(0, 5).map((q) => ({ cell: q.cell, text: q.text.slice(0, 200), existing: q.existing.slice(0, 80) }))
       }
     })

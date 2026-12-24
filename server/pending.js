@@ -179,9 +179,9 @@ export async function apply(keys, { overwrite = [], assessmentId } = {}) {
     const a = getAssessment(id)
     await mirrorTracker(a)
     await deliver(a, 'manual', applied).catch((e) => console.error('[deliver]', id, e?.userMessage || e?.message))
-    await notifyEvent(a, 'applied', { once: false, applied }).catch(() => {})
     const left = db.prepare(`SELECT COUNT(*) n FROM questions WHERE assessment_id = ? AND status IN ${OPEN}`).get(id).n
-    if (!left) await complete(id)
+    if (!left) await complete(id) // sends "Assessment processed", which lists the manual answers
+    else await notifyEvent(a, 'applied', { once: false, applied }).catch(() => {})
   }
   return results
 }

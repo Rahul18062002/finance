@@ -66,6 +66,8 @@ export async function prepare(a) {
     if (!up) throw new UserError('The uploaded file has expired. Upload it again.')
     rows = await fileSheetQuestions(up, { sheet: JSON.parse(a.meta || '{}').sheet, qCol: a.q_col, aCol: a.a_col, startRow: a.start_row, endRow: a.end_row })
   } else throw new UserError('This assessment has no questions.')
+  const skipRows = JSON.parse(a.meta || '{}').skipRows || []
+  rows = rows.filter((r) => !skipRows.includes(r.row))
   if (!rows.length) throw new UserError(`We found no questions in column ${a.q_col}, rows ${a.start_row}–${a.end_row}.`)
   insertQuestions(a, rows)
 }
@@ -218,7 +220,8 @@ export async function processAssessment(id) {
     await mirrorTracker(getAssessment(id))
     await deliver(getAssessment(id), 'auto').catch((e) => console.error('[deliver]', id, e?.userMessage || e?.message))
     if (unanswered === 0) await complete(id)
-    else await notifyEvent(getAssessment(id), 'manual')
+    // Someone started this one in the app and is asked for the missing answers there; they choose whether to send the list.
+    else if (a.source !== 'app') await notifyEvent(getAssessment(id), 'manual')
   } catch (e) {
     console.error(`[engine] assessment ${id} failed:`, e?.cause?.message || e?.message)
     setStatus(id, { status: 'Failed', failure_reason: e.userMessage || 'Something went wrong while processing. Try again.' })
@@ -239,7 +242,10 @@ export async function complete(id) {
   const fresh = getAssessment(id)
   await mirrorTracker(fresh)
   const unanswered = fresh.not_found + fresh.empty_master
-  return notifyEvent(fresh, unanswered === 0 ? 'all' : 'manual')
+  if (!unanswered) return notifyEvent(fresh, fresh.manual ? 'done' : 'all')
+  // Completed with gaps: the list goes out, unless someone already sent it.
+  if (db.prepare("SELECT 1 FROM messages WHERE assessment_id = ? AND event = 'manual' AND status = 'sent' AND test = 0").get(id)) return []
+  return notifyEvent(fresh, 'manual')
 }
 
 /** On start-up, resume anything that was interrupted mid-run. */

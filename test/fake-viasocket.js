@@ -13,6 +13,7 @@ const state = {
   outbox: [],
   flows: [],
   aiCalls: 0,
+  aiLayout: null, // overrides what AI answers for the "Check sheet" step
   failNext: null // e.g. 'Send_Email' makes the next call of that action fail
 }
 
@@ -148,6 +149,15 @@ const user = {
     send: async ({ message, jsonSchema }) => {
       state.aiCalls++
       await new Promise((r) => setTimeout(r, 40))
+      if (state.failNext === 'ai') { state.failNext = null; throw new Error('AI is unavailable') }
+      if (jsonSchema.name === 'sheet_layout') {
+        const rows = message.split('ROWS:\n')[1].split('\n').filter((l) => l.includes('\t')).map((l) => ({ r: Number(l.split('\t')[0]), c: JSON.parse(l.slice(l.indexOf('\t') + 1)) }))
+        const head = rows.find((x) => Object.values(x.c).some((v) => /^questions?$/i.test(v))) || { r: 0, c: {} }
+        const find = (re) => Object.entries(head.c).find(([, v]) => re.test(v))?.[0]
+        const q = find(/^questions?$/i) || 'A', body = rows.filter((x) => x.r > head.r && x.c[q])
+        const asked = body.filter((x) => /\?/.test(x.c[q]))
+        return { content: { question_column: q, answer_column: find(/MSG91/) || find(/respon|remark/i) || 'B', header_row: head.r, start_row: asked[0]?.r || 0, end_row: asked.at(-1)?.r || 0, heading_rows: body.filter((x) => !/\?/.test(x.c[q])).map((x) => x.r), confident: true, reason: 'The headers name these columns.', ...state.aiLayout } }
+      }
       if (jsonSchema.name === 'questions') {
         const text = message.split('TEXT:\n')[1] || ''
         return { content: { questions: text.split('\n').map((l) => l.trim()).filter((l) => /\?$/.test(l) || /^(confirm|provide|describe)\b/i.test(l)) } }

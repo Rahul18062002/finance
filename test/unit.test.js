@@ -136,3 +136,15 @@ test('email template rendering escapes values and keeps blocks', async () => {
   assert.match(m.html, /Open Client Sheet/)
   assert.match(m.slack, /&lt;b&gt;Evil/)
 })
+
+test('AI layout: long sheets fit the request, impossible answers are refused', async () => {
+  const { sheetText, validateLayout } = await import('../server/detect.js')
+  const B = new Map(Array.from({ length: 1000 }, (_, i) => [i + 1, `Do you have control number ${i + 1}? ${'x'.repeat(300)}`]))
+  const g = { A: new Map(), B, C: new Map() }
+  const t = sheetText(g, 1000)
+  assert.ok(t.length <= 45000); assert.match(t, /^1\t/); assert.match(t, /\n1000\t/); assert.match(t, /left out/)
+  const good = { question_column: 'B', answer_column: 'C', header_row: 0, start_row: 2, end_row: 900, heading_rows: [5, 5, 950], confident: true, reason: 'ok' }
+  assert.deepEqual(validateLayout(good, g, 1000).headings, [5])
+  for (const bad of [{ answer_column: 'B' }, { question_column: 'Z' }, { end_row: 1001 }, { start_row: 0 }, { end_row: 1 }, { question_column: 'A', answer_column: 'C' }]) assert.equal(validateLayout({ ...good, ...bad }, g, 1000), null)
+  assert.equal(validateLayout('not json', g, 1000), null)
+})

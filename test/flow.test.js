@@ -122,6 +122,7 @@ test('matching prompt: validation, save, history, try it, reset', async () => {
 test('Google Sheet assessment: G (MSG91 Responses) chosen, answers written, counts, notifications once', async () => {
   const d = await ok('/api/sheets/detect', { method: 'POST', body: { spreadsheetId: CLIENT, gid: '1972837073' } })
   assert.equal(d.qCol, 'B'); assert.equal(d.aCol, 'G'); assert.equal(d.startRow, 9); assert.equal(d.endRow, 16); assert.equal(d.sure, true)
+  assert.equal(d.by, 'ai'); assert.equal(d.count, 8)
   const { id } = await ok('/api/assessments', { method: 'POST', body: { kind: 'sheet', clientName: 'John Doe', spreadsheetId: CLIENT, gid: '1972837073', qCol: 'B', aCol: 'G', startRow: 9, endRow: 16, headerRow: 8 } })
   sheetAssessment = id
   const res = await finished(id)
@@ -135,6 +136,10 @@ test('Google Sheet assessment: G (MSG91 Responses) chosen, answers written, coun
   const cells = st.sheets[CLIENT].tabs[0].cells
   assert.match(cells.G9, /AES-256/); assert.equal(cells.C9, 'client note', "the client's own column is untouched"); assert.equal(cells.G13, undefined)
   const sent = st.outbox.filter((o) => o.key === 'Send_Email' || o.key === 'Send_Message')
+  assert.equal(sent.length, 0, 'started in the app with gaps: nothing goes out until someone sends the list')
+  assert.deepEqual((await ok(`/api/assessments/${id}/notify`, { method: 'POST', body: { event: 'manual', channels: ['slack'] } })).map((r) => [r.channel, r.sent]), [['slack', true]])
+  await ok(`/api/assessments/${id}/notify`, { method: 'POST', body: { event: 'manual', channels: ['email'] } })
+  sent.push(...(await fake()).outbox.filter((o) => o.key === 'Send_Email' || o.key === 'Send_Message'))
   assert.equal(sent.length, 2)
   const email = sent.find((o) => o.key === 'Send_Email').input
   assert.equal(email.to, 'legal@example.com'); assert.match(email.subject, /Manual answers needed — John Doe \(3\)/)
@@ -173,6 +178,9 @@ test('pending answers: grouped, drafts, plan with conflict, apply to client + KB
   await ok('/api/pending/apply', { method: 'POST', body: { confirm: true, overwrite: [left.groups[0].items[0].id] } })
   const d = await ok(`/api/assessments/${sheetAssessment}`)
   assert.equal(d.assessment.status, 'Completed'); assert.equal(d.assessment.manual, 3)
+  const done = d.messages.filter((m) => m.event === 'done')
+  assert.deepEqual(done.map((m) => [m.channel, m.status]).sort(), [['email', 'sent'], ['slack', 'sent']], 'the team hears once that it is processed')
+  assert.match((await fake()).outbox.filter((o) => o.key === 'Send_Email').at(-1).input.messageBody, /CERT-In/, 'with the manual answers')
   assert.equal((await ok('/api/pending')).groups.length, 0)
 })
 
@@ -365,6 +373,55 @@ test('Slack intake: a question in the channel gets a thread reply; a pending ans
   await ok('/api/pending/apply', { method: 'POST', body: { confirm: true, keys: [g.key] } })
   const later = await waitFor(async () => (await fake()).outbox.find((x) => x.key === 'Send_Message' && x.input.destination.thread_ts === '1.3' && /VPN/.test(x.input.markdown_content)))
   assert.ok(later)
+})
+
+test('check sheet: headings, wrong AI answers, AI down, and edits', async () => {
+  const SHEET = { sheet: CLIENT, gid: '1972837073' }, at = { spreadsheetId: CLIENT, gid: '1972837073' }
+  const detect = () => ok('/api/sheets/detect', { method: 'POST', body: at })
+  const ai = (body) => ok('/__fake/ai-layout', { method: 'POST', body })
+  await ok('/__fake/set-cell', { method: 'POST', body: { ...SHEET, cell: 'B12', value: 'Access Control' } })
+  let d = await detect()
+  assert.deepEqual(d.headings.map((x) => x.row), [12]); assert.equal(d.count, 7)
+  // The heading the user left out is never processed.
+  const { id } = await ok('/api/assessments', { method: 'POST', body: { kind: 'sheet', clientName: 'Headings', ...at, qCol: 'B', aCol: 'F', startRow: 9, endRow: 16, skipRows: [12] } })
+  const res = await finished(id)
+  assert.equal(res.assessment.total, 7); assert.ok(!res.questions.some((q) => q.cell === 'B12'))
+  // AI disagrees with the second check, or stops too early: the user is told to look.
+  await ai({ answer_column: 'C', end_row: 14 })
+  d = await detect()
+  assert.equal(d.aCol, 'C'); assert.equal(d.sure, false); assert.match(d.notes.join(' '), /column G instead of C/); assert.match(d.notes.join(' '), /2 more rows .*15, 16/)
+  // An impossible answer is refused, and so is no answer: the rules take over and say so.
+  await ai({ question_column: 'G', answer_column: 'G' })
+  d = await detect(); assert.equal(d.by, 'rules'); assert.equal(d.aCol, 'G'); assert.equal(d.sure, false); assert.match(d.notes[0], /simple rules/)
+  await ai({})
+  await ok('/__fake/fail-next', { method: 'POST', body: { key: 'ai' } })
+  d = await detect(); assert.equal(d.by, 'rules'); assert.match(d.notes[0], /could not check/)
+  // Edited by hand.
+  const r = await ok('/api/sheets/recheck', { method: 'POST', body: { ...at, qCol: 'b', aCol: 'C', startRow: 9, endRow: 12, headings: [12] } })
+  assert.equal(r.count, 3); assert.equal(r.existingCount, 1); assert.deepEqual(r.headings.map((x) => x.row), [12])
+  assert.equal((await api('/api/sheets/recheck', { method: 'POST', body: { ...at, qCol: 'B', aCol: 'B', startRow: 9, endRow: 12 } })).status, 400)
+  assert.equal((await api('/api/sheets/recheck', { method: 'POST', body: { ...at, qCol: 'B', aCol: 'C', startRow: 9, endRow: 2 } })).status, 400)
+  await ok('/__fake/set-cell', { method: 'POST', body: { ...SHEET, cell: 'B12', value: 'Do you have a documented incident response plan?' } })
+  await ok(`/api/assessments/${id}`, { method: 'DELETE' })
+})
+
+test('answering the last open question on the page completes the assessment and tells the team', async () => {
+  const { id } = await ok('/api/assessments', { method: 'POST', body: { clientName: 'One By One', kind: 'paste', questions: ['How many submarines do you own?'] } })
+  const q = (await finished(id)).questions[0]
+  await ok(`/api/questions/${q.id}/answer`, { method: 'POST', body: { answer: 'None.' } })
+  const d = await ok(`/api/assessments/${id}`)
+  assert.equal(d.assessment.status, 'Completed'); assert.equal(d.messages.filter((m) => m.event === 'done' && m.status === 'sent').length, 2)
+  await ok(`/api/assessments/${id}`, { method: 'DELETE' })
+})
+
+test('everything matched: the team is told at once, without anyone clicking', async () => {
+  await ok('/__fake/reset-outbox', { method: 'POST' })
+  const { id } = await ok('/api/assessments', { method: 'POST', body: { kind: 'sheet', clientName: 'All Matched', spreadsheetId: CLIENT, gid: '1972837073', qCol: 'B', aCol: 'H', startRow: 9, endRow: 10 } })
+  assert.equal((await finished(id)).assessment.status, 'Completed')
+  const out = await waitFor(async () => { const o = (await fake()).outbox; return o.length >= 2 ? o : null })
+  assert.match(out.find((o) => o.key === 'Send_Email').input.subject, /All questions answered — All Matched/)
+  assert.match(out.find((o) => o.key === 'Send_Message' && /successfully answered/.test(o.input.markdown_content)).input.markdown_content, new RegExp(CLIENT))
+  await ok(`/api/assessments/${id}`, { method: 'DELETE' })
 })
 
 test('missing-answers popup: saves one assessment only, to the client and the knowledge base; a KB failure can be retried', async () => {

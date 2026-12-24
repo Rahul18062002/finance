@@ -191,12 +191,12 @@ export function detectLayout(grid, { maxRow, companyNames = [] } = {}) {
   }
 
   const questions = qRows.map((r) => ({ row: r, cell: `${qCol}${r}`, text: grid[qCol].get(r).trim(), existing: (grid[aCol]?.get(r) || '').trim() }))
-  const skippedLabels = [...grid[qCol].entries()].filter(([r, v]) => r > headerRow && r >= startRow && r <= endRow && looksLikeSection(v)).length
+  const headings = [...grid[qCol].entries()].filter(([r, v]) => r > headerRow && r >= startRow && r <= endRow && looksLikeSection(v)).map(([row, v]) => ({ row, text: v.trim().slice(0, 120) }))
   const sure = !!(header && header.q === qCol && aSure)
   if (!header) notes.push("We couldn't find the table's header row.")
   return {
     found: true, sure, notes, headerRow: headerRow || null, qCol, aCol, startRow, endRow,
-    questions, existingCount: questions.filter((q) => q.existing).length, skippedLabels,
+    questions, existingCount: questions.filter((q) => q.existing).length, headings, skippedLabels: headings.length,
     headers: headerRow ? Object.fromEntries(cols.map((c) => [c, (grid[c].get(headerRow) || '').trim()])) : {}
   }
 }
@@ -217,7 +217,7 @@ export function buildMaster(grid, layout) {
 }
 
 /** Detects the layout of a tab: reads columns A.. (up to 26) for the first rows. */
-export async function detectTab(spreadsheetId, gid, { companyNames } = {}) {
+export async function readTab(spreadsheetId, gid) {
   const tabs = await listTabs(spreadsheetId)
   const tab = tabs.find((t) => t.gid === String(gid))
   if (!tab) throw new UserError("We couldn't find that tab in the spreadsheet.")
@@ -227,5 +227,9 @@ export async function detectTab(spreadsheetId, gid, { companyNames } = {}) {
   const used = cols.filter((c) => grid[c].size > 0)
   const lastUsed = used.length ? colToNum(used[used.length - 1]) : 1
   for (const c of cols) if (colToNum(c) > lastUsed + 1) delete grid[c]
+  return { tab, grid, maxRow }
+}
+export async function detectTab(spreadsheetId, gid, { companyNames } = {}) {
+  const { tab, grid, maxRow } = await readTab(spreadsheetId, gid)
   return { tab, layout: detectLayout(grid, { maxRow, companyNames }) }
 }

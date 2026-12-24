@@ -206,7 +206,7 @@ function sheetChooser({ onTab }) {
     <label>…or paste its link <input class="link" placeholder="https://docs.google.com/spreadsheets/d/…"><span class="help">The tab in the link is used when it has one.</span></label></div>
     <div class="tabsel"></div><div class="out"></div></div>`).firstChild
   const out = root.querySelector('.out'), tabsel = root.querySelector('.tabsel')
-  let sel = {}
+  let sel = {}, last = ''
   const showTabs = async (body, name) => {
     tabsel.innerHTML = '<p class="muted"><span class="spinner"></span> Opening the spreadsheet…</p>'; out.innerHTML = ''
     try {
@@ -218,9 +218,10 @@ function sheetChooser({ onTab }) {
       s.onchange = go; go()
     } catch (e) { tabsel.innerHTML = `<div class="notice bad">${esc(e.message)}</div>` }
   }
-  picker(root.querySelector('.sp'), 'spreadsheet', { placeholder: 'Search your spreadsheets…', onPick: (o) => showTabs({ spreadsheetId: o.value }, o.label) })
+  picker(root.querySelector('.sp'), 'spreadsheet', { placeholder: 'Search your spreadsheets…', onPick: (o) => { last = ''; showTabs({ spreadsheetId: o.value }, o.label) } })
   const link = root.querySelector('input.link')
-  link.onchange = () => { const v = link.value.trim(); if (v) showTabs({ link: v }, null) }
+  link.onchange = () => { const v = link.value.trim(); if (v && v !== last) { last = v; showTabs({ link: v }, null) } }
+  link.onpaste = () => setTimeout(link.onchange) // open it at once, without leaving the field
   return root
 }
 
@@ -252,7 +253,7 @@ async function newAssessment() {
   const pickKind = (k) => {
     $view.querySelectorAll('.tile').forEach((t) => t.classList.toggle('on', t.dataset.k === k))
     flow.innerHTML = ''
-    if (k === 'sheet') sheetFlow(flow, s, start)
+    if (k === 'sheet') sheetFlow(flow, s, start, common)
     if (k === 'file') fileFlow(flow, s, start)
     if (k === 'paste') pasteFlow(flow, start)
     if (k === 'gdoc') gdocFlow(flow, start)
@@ -261,47 +262,100 @@ async function newAssessment() {
   pickKind('sheet')
 }
 
-/** The "confirm the layout" panel, shared by Google Sheets and spreadsheet files. */
-function layoutPanel(d, s, { onStart, title = 'Confirm the layout' }) {
-  const L = d.found ? d : { qCol: 'B', aCol: 'C', startRow: 2, endRow: 100, count: 0, existingCount: 0, notes: d.notes || [] }
-  const el = h(`<div class="panel"><div class="ph"><h2>${title}</h2>${d.found ? (d.sure ? '<span class="chip s-Completed">Detected</span>' : '<span class="chip s-In-Progress">Please check</span>') : ''}</div><div class="pb">
-    ${d.found ? `<p class="big">We found <b>${d.count}</b> questions in column <b>${L.qCol}</b> (rows ${L.startRow}–${L.endRow}). Answers will go in column <b>${L.aCol}</b>${d.headers?.[L.aCol] ? ` (“${esc(d.headers[L.aCol])}”)` : ''}.${d.sure ? ' Looks right?' : ''}</p>` : `<div class="notice warn"><div class="grow">${(d.notes || []).map(esc).join(' ')} Set the columns yourself below.</div></div>`}
-    ${colMap(d.headers, L.qCol, L.aCol)}
-    ${d.found && d.notes?.length ? `<div class="notice ${d.sure ? '' : 'warn'}"><div class="grow small">${d.notes.map(esc).join(' ')}</div></div>` : ''}
-    ${d.skippedLabels ? `<p class="small muted">${plural(d.skippedLabels, 'section label')} and blank rows will be skipped.</p>` : ''}
-    ${d.sample?.length ? `<details style="margin:6px 0 14px"><summary>Preview the first questions</summary><table style="margin-top:8px"><tbody>${d.sample.map((q) => `<tr><td class="mono" style="width:60px">${esc(q.cell)}</td><td class="small">${esc(q.text)}</td></tr>`).join('')}</tbody></table></details>` : ''}
-    <details ${d.found && d.sure ? '' : 'open'} style="margin-bottom:14px"><summary>Adjust columns and rows</summary>
-      <div class="grid4" style="margin-top:12px"><label>Question column <input name="qCol" value="${L.qCol}" maxlength="2"></label><label>Answer column <input name="aCol" value="${L.aCol}" maxlength="2"></label>
-      <label>Start row <input name="startRow" type="number" min="1" value="${L.startRow}"></label><label>End row <input name="endRow" type="number" min="1" value="${L.endRow}"></label></div></details>
-    ${d.existingCount ? `<div class="notice warn"><div class="grow"><b>${plural(d.existingCount, 'answer cell')} already ${d.existingCount === 1 ? 'has' : 'have'} content.</b> What should we do with ${d.existingCount === 1 ? 'it' : 'them'}?
-      <label class="radio"><input type="radio" name="existing" value="skip" checked><span><b>Skip them</b> — leave what's there (recommended)</span></label>
-      <label class="radio"><input type="radio" name="existing" value="overwrite"><span><b>Overwrite them</b> with answers from the knowledge base</span></label></div></div>` : ''}
-    <div class="row"><button class="primary" id="go">Fill the answers</button><span class="small muted">Questions go to AI in batches of ${s.options.batchSize}.</span></div></div></div>`).firstChild
-  el.querySelector('#go').onclick = (e) => busy(e.currentTarget, async () => {
-    const v = (k) => el.querySelector(`[name=${k}]`).value
+/**
+ * The check before processing, shared by Google Sheets and spreadsheet files: columns and rows as editable fields.
+ * recheck(layout) recounts from the sheet after an edit; files have none, and are read again when processing starts.
+ */
+function layoutPanel(d, s, { onStart, recheck }) {
+  const L = d.found ? d : { qCol: 'B', aCol: 'C', startRow: 2, endRow: 100 }
+  const el = h(`<div class="panel layout"><div class="ph"><h2>Check before processing</h2>${d.found && d.sure ? `<span class="chip s-Completed">${d.by === 'ai' ? 'Checked by AI' : 'Detected'}</span>` : '<span class="chip s-In-Progress">Please check</span>'}</div><div class="pb">
+    <p class="muted">${d.found ? `${d.by === 'ai' ? 'AI filled these in.' : 'We filled these in.'} Change anything that is wrong.` : 'Fill these in yourself.'}${d.reason ? ` <span class="small">${esc(d.reason)}</span>` : ''}</p>
+    <div class="grid4"><label>Question column <input name="qCol" value="${esc(L.qCol)}" maxlength="2"></label><label>Answer column <input name="aCol" value="${esc(L.aCol)}" maxlength="2"></label>
+      <label>Start row <input name="startRow" type="number" min="1" value="${L.startRow}"></label><label>End row <input name="endRow" type="number" min="1" value="${L.endRow}"></label></div>
+    ${d.notes?.length ? `<div class="notice ${d.sure ? '' : 'warn'}"><div class="grow small">${d.notes.map(esc).join('<br>')}</div></div>` : ''}
+    <div class="map"></div><div class="sum"></div>
+    <div class="row"><button class="primary" id="go">Process</button><span class="small muted">Answers from the knowledge base are written to the answer column.</span></div></div></div>`).firstChild
+  const inp = (k) => el.querySelector(`[name=${k}]`), go = el.querySelector('#go'), sum = el.querySelector('.sum')
+  const now = () => ({ qCol: inp('qCol').value.toUpperCase().trim(), aCol: inp('aCol').value.toUpperCase().trim(), startRow: Number(inp('startRow').value), endRow: Number(inp('endRow').value) })
+  let cur = d.found ? d : null, turn = 0
+  const draw = () => {
+    const v = now()
+    el.querySelector('.map').innerHTML = colMap(d.headers, v.qCol, v.aCol)
+    if (!cur) { sum.innerHTML = '<p class="small muted">The questions are read again from these columns and rows when you click Process.</p>'; return }
+    const hd = cur.headings || []
+    sum.innerHTML = `<p class="big"><b>${plural(cur.count, 'question')}</b> to answer. Answers go in column <b>${esc(v.aCol)}</b>${d.headers?.[v.aCol] ? ` (“${esc(d.headers[v.aCol])}”)` : ''}.</p>
+      ${cur.sample?.length ? `<details style="margin:6px 0 14px"><summary>Preview the first questions</summary><table style="margin-top:8px"><tbody>${cur.sample.map((q) => `<tr><td class="mono" style="width:60px">${esc(q.cell)}</td><td class="small">${esc(q.text)}</td></tr>`).join('')}</tbody></table></details>` : ''}
+      ${hd.length ? `<label class="row small" style="font-weight:500">${sw('skip', true)} Leave out ${plural(hd.length, 'section heading')}</label><details style="margin:0 0 14px"><summary>Show ${hd.length === 1 ? 'it' : 'them'}</summary><div class="small" style="margin-top:8px;max-height:180px;overflow:auto">${hd.map((x) => `<div><span class="mono muted">${esc(v.qCol)}${x.row}</span> ${esc(x.text)}</div>`).join('')}</div></details>` : ''}
+      ${cur.existingCount ? `<div class="notice warn"><div class="grow"><b>${plural(cur.existingCount, 'answer cell')} already ${cur.existingCount === 1 ? 'has' : 'have'} content.</b> What should we do with ${cur.existingCount === 1 ? 'it' : 'them'}?
+        <label class="radio"><input type="radio" name="existing" value="skip" checked><span><b>Skip them</b> — leave what's there (recommended)</span></label>
+        <label class="radio"><input type="radio" name="existing" value="overwrite"><span><b>Overwrite them</b> with answers from the knowledge base</span></label></div></div>` : ''}`
+  }
+  const edited = async () => {
+    if (!recheck) { cur = null; draw(); return }
+    const mine = ++turn
+    go.disabled = true; sum.innerHTML = '<p class="muted"><span class="spinner"></span> Counting the questions…</p>'
+    const v = now()
+    try {
+      // AI's headings only hold for the column it looked at.
+      const r = await recheck({ ...v, headings: d.by === 'ai' && v.qCol === d.qCol ? d.headings.map((x) => x.row) : undefined })
+      if (mine !== turn) return
+      cur = r; draw(); go.disabled = !r.count
+    } catch (e) {
+      if (mine !== turn) return
+      sum.innerHTML = `<div class="notice bad"><div class="grow">${esc(e.message)}</div><button type="button" class="again">Check again</button></div>`
+      sum.querySelector('.again').onclick = edited
+    }
+  }
+  for (const k of ['qCol', 'aCol', 'startRow', 'endRow']) inp(k).onchange = edited
+  draw()
+  if (!d.found && recheck) edited()
+  go.onclick = (e) => busy(e.currentTarget, async () => {
+    const v = now()
     const existingMode = el.querySelector('[name=existing]:checked')?.value || 'skip'
     let overwriteConfirmed = false
     if (existingMode === 'overwrite') {
-      overwriteConfirmed = await confirmDialog('Overwrite existing answers?', `${plural(d.existingCount, 'cell')} in column ${esc(v('aCol').toUpperCase())} already ${d.existingCount === 1 ? 'has' : 'have'} content. Matched answers will replace it. This can't be undone from AssessmentFlow.`, 'Overwrite', true)
+      overwriteConfirmed = await confirmDialog('Overwrite existing answers?', `${plural(cur.existingCount, 'cell')} in column ${esc(v.aCol)} already ${cur.existingCount === 1 ? 'has' : 'have'} content. Matched answers will replace it. This can't be undone from AssessmentFlow.`, 'Overwrite', true)
       if (!overwriteConfirmed) return
     }
-    await onStart({ qCol: v('qCol').toUpperCase().trim(), aCol: v('aCol').toUpperCase().trim(), startRow: Number(v('startRow')), endRow: Number(v('endRow')), existingMode, overwriteConfirmed })
+    await onStart({ ...v, existingMode, overwriteConfirmed, skipRows: el.querySelector('[name=skip]')?.checked ? cur.headings.map((x) => x.row) : [] })
   })
   return el
 }
 
-function sheetFlow(flow, s, start) {
-  const panel = h('<div class="panel"><div class="ph"><h2>Client sheet</h2></div><div class="pb"><div class="chooser"></div></div></div><div class="preview"></div>')
-  flow.append(panel)
+function sheetFlow(flow, s, start, common) {
+  flow.append(h('<div class="panel"><div class="ph"><h2>Client sheet</h2></div><div class="pb"><div class="chooser"></div></div></div><div class="preview"></div>'))
   const preview = flow.querySelector('.preview')
+  let turn = 0
   flow.querySelector('.chooser').append(sheetChooser({
-    onTab: async (sel) => {
-      preview.innerHTML = `<div class="panel"><div class="pb"><span class="spinner"></span> Finding the questions in <b>${esc(sel.title)}</b>…</div></div>`
-      const d = await api('/api/sheets/detect', { method: 'POST', body: { spreadsheetId: sel.spreadsheetId, gid: sel.gid } })
-      preview.innerHTML = ''
-      preview.append(layoutPanel(d, s, { onStart: (L) => start({ kind: 'sheet', spreadsheetId: sel.spreadsheetId, spreadsheetName: sel.name, gid: sel.gid, sheetTitle: sel.title, headerRow: d.headerRow, ...L }) }))
+    onTab: (sel, out) => {
+      turn++; preview.innerHTML = ''
+      out.innerHTML = `<div class="row"><button type="button" class="primary check">Check sheet</button><span class="small muted">AI finds the question column, answer column, start row and end row. Nothing is written yet.</span></div>`
+      out.querySelector('.check').onclick = (e) => busy(e.currentTarget, async () => {
+        common() // the client name comes first
+        const mine = ++turn, where = { spreadsheetId: sel.spreadsheetId, gid: sel.gid }
+        preview.innerHTML = `<div class="panel"><div class="pb"><span class="spinner"></span> AI is reading <b>${esc(sel.title)}</b>…</div></div>`
+        try {
+          const d = await api('/api/sheets/detect', { method: 'POST', body: where })
+          if (mine !== turn) return
+          preview.innerHTML = ''
+          preview.append(layoutPanel(d, s, {
+            recheck: (L) => api('/api/sheets/recheck', { method: 'POST', body: { ...where, ...L } }),
+            onStart: (L) => start({ kind: 'sheet', ...where, spreadsheetName: sel.name, sheetTitle: sel.title, headerRow: d.headerRow, ...L })
+          }))
+          preview.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        } catch (err) { if (mine === turn) preview.innerHTML = `<div class="notice bad">${esc(err.message)}</div>` }
+      })
     }
   }))
+}
+
+/** Sends the Not Found and empty questions of one assessment to the team, on request. Returns true when it went out. */
+async function sendMissing(a, channel) {
+  const slack = channel === 'slack'
+  if (!(await confirmDialog(slack ? 'Send the list to Slack?' : 'Send the list by email?', `The Not Found and empty questions from <b>${esc(a.client_name)}</b> go to ${slack ? 'the Slack channels' : 'the email recipients'} set in Notifications, with links to the client sheet and Pending answers.`, 'Send'))) return false
+  const [r] = await api(`/api/assessments/${a.id}/notify`, { method: 'POST', body: { event: 'manual', channels: [channel] } })
+  toast(r?.sent ? (slack ? 'List sent to Slack.' : 'List sent by email.') : `${r?.skipped || r?.error || 'Not sent.'}${r?.skipped ? ' Set it up in Notifications or Settings.' : ''}`, !r?.sent)
+  return !!r?.sent
 }
 
 function fileFlow(flow, s, start) {
@@ -418,7 +472,7 @@ async function assessmentView(id) {
       $view.append(h(`<div class="notice ${a.status === 'Completed' || !unanswered.length ? 'ok' : 'warn'}"><div class="grow">
         ${a.status === 'Completed' ? `<b>Completed</b> ${fmt(a.completed_at)}.` : unanswered.length ? `<b>${plural(unanswered.length, 'question')} need${unanswered.length === 1 ? 's' : ''} a manual answer.</b> Answer them below or in Pending answers — answers go to the client${a.kind === 'sheet' ? ' sheet' : ''} and, if you choose, the knowledge base.` : '<b>Everything is answered.</b>'}
         <span class="small">Processed ${fmt(a.processed_at)}${a.skipped_existing ? ` · ${plural(a.skipped_existing, 'answer')} already there ${a.skipped_existing === 1 ? 'was' : 'were'} left alone` : ''}.</span></div>
-        <div class="row">${unanswered.length ? '<button class="primary" id="fillMissing">Fill missing answers</button>' : ''}${a.kind === 'sheet' && unanswered.length ? '<button id="sync">Check the sheet for answers</button>' : ''}</div></div>`))
+        <div class="row">${unanswered.length ? '<button class="primary" id="fillMissing">Fill missing answers</button><button data-missing="slack">Send list to Slack</button><button data-missing="email">Send list by email</button>' : ''}${a.kind === 'sheet' && unanswered.length ? '<button id="sync">Check the sheet for answers</button>' : ''}</div></div>`))
     }
 
     // review workspace
@@ -447,7 +501,7 @@ async function assessmentView(id) {
     const msgs = d.messages
     const msgPanel = h(`<div class="cols-2"><div class="panel"><div class="ph"><h2>Messages</h2><span class="hint">Email, Slack and replies for this assessment</span></div><div class="pb flush" style="overflow-x:auto">
       ${msgs.length ? `<table class="loglist"><tbody>${msgs.map((m) => `<tr><td class="small muted" style="white-space:nowrap">${fmt(m.at)}</td><td>${m.event === 'reply' ? 'Answers sent back' : esc(EVENT_LABEL[m.event] || m.event)}<div class="small muted">${m.channel === 'email' ? 'Email' : m.channel === 'slack' ? 'Slack' : 'Google Doc'} · ${esc(m.recipients || '')}</div></td><td>${m.status === 'sent' ? '<span class="chip s-Completed">Sent</span>' : m.status === 'failed' ? `<span class="chip s-Failed">Failed</span><div class="small error">${esc(m.error || '')}</div>` : '<span class="chip s-In-Progress">Sending</span>'}</td><td>${m.status === 'failed' ? `<button class="ghost" data-retry="${m.id}">Retry</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="muted" style="padding:16px 18px;margin:0">No messages yet.</p>'}
-      <div style="padding:12px 18px;border-top:1px solid var(--line-2)" class="row"><select id="sendEvent" style="width:auto"><option value="manual">Manual answers needed</option><option value="all">All answered</option><option value="failed">Failed</option></select><button id="sendAgain">Send now</button>${['email', 'slack', 'gdoc'].includes(a.kind) ? '<button id="deliver">Send the answers back again</button>' : ''}</div></div></div>
+      <div style="padding:12px 18px;border-top:1px solid var(--line-2)" class="row"><select id="sendEvent" style="width:auto"><option value="manual">Manual answers needed</option><option value="done">Assessment processed</option><option value="all">All answered</option><option value="failed">Failed</option></select><button id="sendAgain">Send now</button>${['email', 'slack', 'gdoc'].includes(a.kind) ? '<button id="deliver">Send the answers back again</button>' : ''}</div></div></div>
       <div class="panel"><div class="ph"><h2>Extra recipients</h2></div><div class="pb"><label>Also email for this client <input name="extraEmails" value="${esc((a.extra_emails || []).join(', '))}" placeholder="sales.owner@company.com"><span class="help">Added to the usual recipients for this assessment only.</span></label><button id="saveExtra">Save</button></div></div></div>`)
     $view.append(msgPanel)
     $view.querySelectorAll('[data-retry]').forEach((b) => (b.onclick = () => busy(b, async () => { const r = await api(`/api/messages/${b.dataset.retry}/retry`, { method: 'POST' }); toast(r.sent ? 'Sent.' : r.error || 'Failed again.', !r.sent); render() })))
@@ -466,7 +520,7 @@ async function assessmentView(id) {
     $view.append(h(`<div class="row" style="margin-top:8px"><button class="danger" id="del">Delete assessment</button><span class="small muted">Removes it from AssessmentFlow only; the client's sheet or file is not changed.</span></div>`))
     $view.querySelector('#retry')?.addEventListener('click', (e) => busy(e.currentTarget, async () => { await api(`/api/assessments/${id}/retry`, { method: 'POST' }); render() }))
     $view.querySelector('#complete')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
-      const msg = unanswered.length ? `${plural(unanswered.length, 'question')} ${unanswered.length === 1 ? 'is' : 'are'} still unanswered. The “Manual answers needed” message goes out once per assessment; if it was already sent, nothing is sent again.` : 'This sends the “All answered” message (once).'
+      const msg = unanswered.length ? `${plural(unanswered.length, 'question')} ${unanswered.length === 1 ? 'is' : 'are'} still unanswered. The “Manual answers needed” message goes out once per assessment; if it was already sent, nothing is sent again.` : 'This tells the team by email and Slack that every question is answered (once).'
       if (!(await confirmDialog('Mark as completed?', msg, 'Mark completed'))) return
       await api(`/api/assessments/${id}/complete`, { method: 'POST' }); toast('Marked completed.'); render()
     }))
@@ -484,17 +538,19 @@ async function assessmentView(id) {
     if (active) poll = setTimeout(render, 2500)
     else refreshSide()
     // Finished with gaps: ask for the missing answers first. "Later" keeps it closed for this browser session.
+    $view.querySelectorAll('[data-missing]').forEach((b) => (b.onclick = () => busy(b, async () => { if (await sendMissing(a, b.dataset.missing)) render() })))
     $view.querySelector('#fillMissing')?.addEventListener('click', () => fillMissing(a, d.kb, render))
     if (a.status === 'Answered' && !active && unanswered.length && !sessionStorage.getItem(`later-${a.id}`) && !document.querySelector('dialog[open]')) fillMissing(a, d.kb, render)
   }
   await render()
 }
-const EVENT_LABEL = { all: 'All answered', manual: 'Manual answers needed', failed: 'Assessment failed', applied: 'Manual answers applied', started: 'Assessment started', digest: 'Daily summary' }
+const EVENT_LABEL = { all: 'All answered', done: 'Assessment processed', manual: 'Manual answers needed', failed: 'Assessment failed', applied: 'Manual answers applied', started: 'Assessment started', digest: 'Daily summary' }
 
 /** The popup with every Not Found / empty question of one assessment. Save writes the client and the knowledge base. */
 async function fillMissing(a, kb, rerender) {
   const p = await api(`/api/pending?assessmentId=${a.id}`).catch((e) => { toast(e.message, true); return null })
   if (!p?.groups.length || location.hash.split('?')[0] !== `#/a/${a.id}` || document.querySelector('dialog[open]')) return
+  p.groups.sort((x, y) => x.items[0].row - y.items[0].row) // the order of the questionnaire
   const place = { sheet: 'the client sheet', gdoc: 'the client doc', email: 'the email thread', slack: 'the Slack thread' }[a.kind] || 'this assessment'
   const kbName = kb?.name || 'knowledge base'
   const jobs = new Map() // key -> { timer, saving }
@@ -505,7 +561,8 @@ async function fillMissing(a, kb, rerender) {
         <textarea id="fill${i}" placeholder="Write the answer…">${esc(g.draft)}</textarea>
         <div class="row between"><label class="row small" style="margin:0;font-weight:500">${sw('kb', g.addToKb)} Save in the knowledge base</label><button type="button" class="ghost sug">Suggest</button></div><div class="sg"></div></div>`).join('')}</div>
       <div class="msg"></div>
-      <div class="row between" style="margin-top:14px"><span class="small muted count"></span><div class="row"><button type="button" class="later">Later</button><button type="button" class="primary save">Save answers</button></div></div></div>`))
+      <div class="row small ask"><span class="muted">Someone else knows the answers?</span><button type="button" class="ghost" data-send="slack">Send list to Slack</button><button type="button" class="ghost" data-send="email">Send list by email</button></div>
+      <div class="row between" style="margin-top:8px"><span class="small muted count"></span><div class="row"><button type="button" class="later">Later</button><button type="button" class="primary save">Save answers</button></div></div></div>`))
     const cards = [...body.querySelectorAll('.fillq')]
     const val = (c) => c.querySelector('textarea').value.trim()
     const count = () => { const n = cards.filter(val).length; body.querySelector('.count').textContent = `${n} of ${cards.length} answered${n && n < cards.length ? ' · the rest stay in Pending answers' : ''}`; body.querySelector('.save').disabled = !n }
@@ -527,9 +584,10 @@ async function fillMissing(a, kb, rerender) {
       })
     })
     count()
+    body.querySelectorAll('[data-send]').forEach((b) => (b.onclick = () => busy(b, () => sendMissing(a, b.dataset.send))))
     body.querySelector('.later').onclick = () => close(null)
     body.querySelector('.save').onclick = (ev) => busy(ev.currentTarget, async () => {
-      const lock = (on) => body.querySelectorAll('textarea, input, .later, .sug').forEach((x) => (x.disabled = on))
+      const lock = (on) => body.querySelectorAll('textarea, input, .later, .sug, [data-send]').forEach((x) => (x.disabled = on))
       const dlg = body.closest('dialog')
       lock(true); dlg.dataset.saving = '1'
       try {

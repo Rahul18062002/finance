@@ -10,15 +10,16 @@ export const statusLabel = (s) => (s === 'empty_master' ? 'Empty in knowledge ba
 
 export const EVENTS = {
   all: { label: 'All questions answered', help: 'Every question was answered from the knowledge base.', email: true, slack: true },
-  manual: { label: 'Manual answers needed', help: 'Processing finished and some questions need a person (with the list).', email: true, slack: true },
+  done: { label: 'Assessment processed', help: 'The last missing answers were filled in by your team, so every question now has an answer.', email: true, slack: true },
+  manual: { label: 'Manual answers needed', help: 'The list of Not Found and empty questions. Sent by itself for questionnaires that arrive from the tracker, email or Slack; for ones you start in the app, you send it with a button.', email: true, slack: true },
   failed: { label: 'Assessment failed', help: 'Processing stopped with an error.', email: true, slack: true },
-  applied: { label: 'Manual answers applied', help: 'Answers from Pending answers were written to the client and the knowledge base.', email: false, slack: false },
+  applied: { label: 'Manual answers applied', help: 'Answers from Pending answers were written, and other questions are still waiting.', email: false, slack: false },
   started: { label: 'Assessment started', help: 'A new assessment began processing.', email: false, slack: false },
   digest: { label: 'Daily summary', help: 'Once a day: every question still waiting for an answer, across clients.', email: false, slack: false }
 }
 
 export const PLACEHOLDERS = {
-  client_name: 'Client name', source: 'Where the questions came from', total: 'Number of questions', answered: 'Answered (automatic + manual)',
+  client_name: 'Client name', source: 'Where the questions came from', total: 'Number of questions', answered: 'Answered (automatic + manual)', manual_count: 'Answered by the team',
   pending_count: 'Questions still waiting', not_found: 'Not Found count', empty_in_kb: 'Empty-in-knowledge-base count', failure_reason: 'Why it failed',
   sheet_link: 'Client sheet / file link', master_link: 'Knowledge base link', pending_link: 'Pending answers page', app_link: 'This assessment in AssessmentFlow',
   sender_name: 'Sender name', date: 'Today', questions_table: 'Table of waiting questions (email)', questions_list: 'List of waiting questions',
@@ -31,6 +32,10 @@ export const DEFAULT_TEMPLATES = {
   all: {
     email: { subject: 'All questions answered — {{client_name}}', body: 'Hi Legal Team,\n\nThis is to inform you that **all questions** received from **{{client_name}}** have been successfully answered using the existing entries in the master knowledge base.\n\nNo manual action is required. The automation can proceed using the available knowledge base responses.\n\n{{client_sheet_button}}\n\n{{regards}}' },
     slack: { text: 'Hi Team,\nThis is to inform you that all questions received from {{client_name}} have been successfully answered using the existing entries in the master knowledge base.\nNo manual action is required. The automation can proceed using the available knowledge base responses.\nGoogle Sheet:\n{{sheet_link}}' }
+  },
+  done: {
+    email: { subject: 'Assessment processed — {{client_name}}', body: 'Hi Team,\n\nThe questionnaire from **{{client_name}}** has been processed. All questions now have an answer. These were answered by the team:\n\n{{applied_list}}\n\n{{client_sheet_button}} {{master_sheet_button}}\n\n{{regards}}' },
+    slack: { text: 'Hi Team,\nThe questionnaire from *{{client_name}}* has been processed. All questions now have an answer, including {{manual_count}} answered by the team.\n*Client Sheet:* {{sheet_link}}' }
   },
   manual: {
     email: { subject: 'Manual answers needed — {{client_name}} ({{pending_count}})', body: 'Hi Team,\n\nWe received the following questions from **{{client_name}}**, but they could not be matched with any existing entries in the master knowledge base and require manual answers.\n\n{{questions_table}}\n\nPlease add the appropriate answers directly in the sheet for the corresponding rows, or in Pending answers.\n\n{{client_sheet_button}} {{master_sheet_button}} {{pending_button}}\n\n{{regards}}' },
@@ -124,7 +129,7 @@ export function variables(a, { applied = [], list } = {}) {
   return {
     text: {
       client_name: a?.client_name || 'All clients', source: SOURCES[a?.kind] || '', total: String(a?.total ?? waiting.length),
-      answered: String((a?.answered ?? 0) + (a?.manual ?? 0)), pending_count: String(waiting.length), not_found: String(a?.not_found ?? 0),
+      answered: String((a?.answered ?? 0) + (a?.manual ?? 0)), manual_count: String(a?.manual ?? 0), pending_count: String(waiting.length), not_found: String(a?.not_found ?? 0),
       empty_in_kb: String(a?.empty_master ?? 0), failure_reason: a?.failure_reason || '', sheet_link: linkFor(a), master_link: kbLink(a),
       pending_link: pendingLink, app_link: a ? `${baseUrl()}/#/a/${a.id}` : baseUrl(), sender_name: r.senderName,
       date: new Date().toLocaleDateString('en-GB', { timeZone: getSetting('timeZone', 'Asia/Kolkata') }),
@@ -148,6 +153,7 @@ const BLOCKS = /\{\{\s*(questions_table|applied_list|client_sheet_button|master_
 /** Renders one event for both channels. tpl overrides the saved template (used by the editor's preview). */
 export function render(event, a, { tpl, applied, list } = {}) {
   const T = tpl || templates()[event]
+  if (event === 'done' && a?.id && !applied?.length) applied = db.prepare("SELECT text, answer FROM questions WHERE assessment_id = ? AND status = 'manual' ORDER BY row, id").all(a.id).map((q) => ({ text: q.text, answer: q.answer || '' }))
   const v = variables(a, { applied, list })
   // Email: plain text with **bold**, blank lines between paragraphs, and block placeholders (tables, buttons).
   const blocks = String(T.email?.body || '').replace(/\r/g, '').split(/\n{2,}/).map((para) => {
